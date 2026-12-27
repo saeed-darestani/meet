@@ -79,6 +79,28 @@ body {
     z-index: 16;
     height: min(663px, calc(100dvh - 12px));
 }
+/* SFU draws toolbar icons as an inner <i> (P2P puts them on the button): center it in the button */
+#bottomButtons button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+/* Participant list action buttons (mute / hide / stop all, per peer): same inner <i> layout */
+.about-buttons button,
+.participant-action-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+.about-buttons button {
+    min-height: 28px;
+}
+
+/* The icon font's ascent leaves the glyph ink ~1.5px above the box center */
+#bottomButtons button > i {
+    translate: 0 1.5px;
+}
+
 /* Room.css rounds the split buttons' main half 10-12px on phones (more specific than the design's rule) */
 #bottomButtons .split-btn > button:not(.device-dropdown-toggle) {
     border-radius: var(--ds-radius-full, 999px);
@@ -388,16 +410,79 @@ body {
     color: var(--ink);
     background-color: var(--select-bg);
 }
-.init-user select,
-.init-user select:hover,
-.init-user select:focus {
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%2380868b' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-}
 .init-user select:hover {
     border-color: rgba(var(--ink-rgb), 0.3);
     background-color: rgba(var(--ink-rgb), 0.08) !important;
 }
 @supports (appearance: base-select) {
+    :is(.init-user, #captionFooter) select {
+        &,
+        &::picker(select) {
+            appearance: base-select;
+        }
+        &::picker-icon {
+            content: '\e313';
+            font-family: 'Room Icons';
+            opacity: 0.7;
+        }
+        &::picker(select) {
+            box-sizing: border-box;
+            width: max-content;
+            min-width: max(anchor-size(width), 220px);
+            max-width: min(420px, calc(100vw - 24px));
+            max-height: 320px;
+            margin-block: 8px;
+            padding: 8px;
+            color: var(--ink);
+            border: 1px solid rgba(var(--ink-rgb), 0.12);
+            border-radius: 20px;
+            background: linear-gradient(rgba(var(--ink-rgb), 0.05) 0 0), var(--body-bg);
+            box-shadow: 0 12px 40px rgba(0, 0, 0, 0.32);
+            opacity: 0;
+            translate: 0 6px;
+            transition:
+                opacity 0.16s var(--ds-ease-standard),
+                translate 0.16s var(--ds-ease-standard),
+                overlay 0.16s allow-discrete,
+                display 0.16s allow-discrete;
+        }
+        &:open::picker(select) {
+            opacity: 1;
+            translate: 0 0;
+        }
+        @starting-style {
+            &:open::picker(select) {
+                opacity: 0;
+                translate: 0 6px;
+            }
+        }
+        & option {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            min-height: var(--ds-touch-min, 44px);
+            padding: 8px 14px;
+            font-size: 0.9rem;
+            font-weight: 500;
+            line-height: 1.35;
+            white-space: normal;
+            border-radius: 12px;
+            background-color: transparent;
+        }
+        & option:is(:hover, :focus-visible) {
+            outline: none;
+            box-shadow: none;
+            background-color: rgba(var(--ink-rgb), 0.08);
+        }
+        & option:checked {
+            color: var(--dd-color);
+            background-color: color-mix(in srgb, var(--dd-color) 14%, transparent);
+        }
+        & option::checkmark {
+            order: 1;
+            margin-inline-start: auto;
+        }
+    }
     .init-user select {
         align-content: center;
         overflow: clip;
