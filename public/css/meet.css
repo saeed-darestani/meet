@@ -89,6 +89,13 @@ body {
     --color-danger-strong: #d93025;
 }
 
+/* Room.css shrinks the join page to a 520px stacked card when there is no camera: the design keeps its layout */
+@media screen and (min-width: 769px) {
+    .swal2-popup.init-modal-size:has(.init-user.no-camera) {
+        width: min(1200px, 100%) !important;
+    }
+}
+
 /* Pinned chat: a floating card beside the stage, as in the P2P design (chatPinned sets top/right inline) */
 #chatRoom.is-pinned {
     top: 8px !important;
