@@ -312,8 +312,6 @@
 
 #mySettings {
     --panel-bg: var(--surface);
-    width: min(860px, calc(100vw - 32px));
-    padding: 0;
     border: none;
     border-radius: 20px;
     background: var(--panel-bg);
@@ -323,132 +321,7 @@
     backdrop-filter: none;
 }
 
-#mySettingsHeader {
-    min-height: 0;
-    padding: 18px 16px 14px 24px;
-}
-
-#mySettingsTitle {
-    margin-inline: 0 auto;
-    font-size: 1.375rem;
-    font-weight: 400;
-    letter-spacing: 0;
-}
-
-#mySettingsCloseBtn {
-    background: transparent;
-}
-
-#mySettingsNav {
-    gap: 0;
-    padding: 0 0 16px;
-    background: var(--panel-bg);
-}
-
-#mySettingsNav button {
-    height: 44px;
-    margin: 0;
-    padding: 0 20px 0 24px;
-    gap: 16px;
-    border: none;
-    border-radius: 0 999px 999px 0;
-    font-size: 1.05rem;
-}
-
-.tabButtonText {
-    font-size: 0.875rem !important;
-    font-weight: 400;
-}
-
-#mySettingsNav button.active .tabButtonText {
-    font-weight: 500;
-}
-
-/* The chosen tab already names the page; phones hide the tabs, so they keep the intro */
-.settings-nav-label {
-    display: none !important;
-}
-
-@media screen and (min-width: 831px) {
-    #mySettings .mySettingsMain {
-        height: min(600px, calc(100dvh - 130px));
-    }
-    #mySettingsNav {
-        width: 224px;
-        flex-shrink: 0;
-    }
-    #mySettings .settings-section-intro {
-        display: none;
-    }
-    #mySettings .tabActions {
-        height: 100%;
-        max-height: none;
-        box-sizing: border-box;
-        padding: 0 24px 24px;
-    }
-}
-
-#mySettings .settings-subsection {
-    padding: 0;
-    border: none;
-    border-radius: 0;
-    background: none;
-}
-
-#mySettings .settings-subsection + .settings-subsection {
-    margin-top: 28px;
-}
-
-#mySettings .settings-subsection-title {
-    margin: 4px 0 10px;
-    color: var(--dd-color);
-    font-size: 0.875rem;
-    font-weight: 500;
-    letter-spacing: 0;
-    text-transform: none;
-}
-
-#mySettings :is(.settings-subsection-title, .settings-field > .title, td > .title) > i {
-    display: none;
-}
-
-#mySettings .settings-field,
-#mySettings :is(#mySettingsTable, .mySettingsTable) tr + tr {
-    border: none;
-}
-
-#mySettings .settings-field > .title {
-    margin-bottom: 6px;
-    font-size: 0.8125rem;
-    color: var(--ink-muted);
-}
-
-#mySettings select {
-    height: 48px;
-    max-width: 420px;
-    padding: 0 14px;
-    border: 1px solid rgba(var(--ink-rgb), 0.38);
-    border-radius: 8px;
-    background: transparent;
-    font-size: 0.9375rem;
-}
-
-#mySettings select:hover {
-    border-color: var(--ink);
-    background: rgba(var(--ink-rgb), 0.04);
-}
-
-#mySettings .settings-video-preview {
-    border: none;
-    border-radius: var(--tile-radius);
-}
-
 /* Title starts after the phone menu button */
-@media screen and (max-width: 830px) {
-    #mySettingsTitle {
-        margin-inline-start: 48px;
-    }
-}
 
 .msg-grouped .msg-img {
     visibility: hidden;
@@ -556,17 +429,6 @@ body:not(.swal2-toast-shown) .swal2-container.swal2-backdrop-show:not(.init-page
     border: none;
     border-radius: 0;
     background: transparent;
-}
-
-.poll-title-mark,
-.editor-title-mark {
-    display: none;
-}
-
-.poll-title-text,
-.editor-title-text {
-    font-size: 1.25rem;
-    font-weight: 400;
 }
 
 :is(.poll-header-options, .editor-header-options) button {
@@ -998,34 +860,6 @@ body.swal2-toast-shown .swal2-container.swal2-container {
     animation: logoBreathe 2.2s ease-in-out infinite;
 }
 
-/*--------------------------------------------------------------
-# Remaining boxes
---------------------------------------------------------------*/
-
-/* Room actions: list rows instead of boxed buttons (client.js shows them with an inline display) */
-#mySettings #tabRoom .settings-subsection button:not(.settings-icon-btn) {
-    display: flex !important;
-    align-items: center;
-    gap: 14px;
-    min-height: 44px;
-    margin: 0;
-    padding: 0 12px;
-    border: none !important;
-    border-radius: 12px;
-    background: transparent;
-    font-size: 0.9375rem;
-    line-height: 1;
-}
-
-#mySettings #tabRoom .settings-subsection button.hidden:not(.settings-icon-btn),
-#mySettings #tabRoom .settings-subsection button[style*='none']:not(.settings-icon-btn) {
-    display: none !important;
-}
-
-#mySettings #tabRoom .settings-subsection button:hover {
-    background: rgba(var(--ink-rgb), 0.08);
-}
-
 #bottomButtons
     :is(#startAudioDeviceMenu, #startVideoDeviceMenu, #settingsExtraMenu)
     :is(.device-menu-header, .extra-menu-group) {
@@ -1064,18 +898,6 @@ body.swal2-toast-shown .swal2-container.swal2-container {
     border: none;
     border-radius: 20px;
     box-shadow: var(--dialog-shadow);
-}
-
-#mySettings :is(#tabProfile, #tabRecording, #tabAudio) button {
-    min-height: 40px;
-    padding-inline: 18px;
-    border: 1px solid var(--outline);
-    border-radius: 999px;
-    background: transparent;
-}
-
-#mySettings .tabcontent button::before {
-    vertical-align: -0.15em;
 }
 
 /* Pinned tile: same gap and corners as the grid (its inline size is 100%) */

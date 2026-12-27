@@ -55,7 +55,6 @@
     .fa-trash,
     .fa-trash-alt,
     .fa-file-alt,
-    .fa-object-ungroup,
     .fa-pen-ruler,
     .fa-display,
     .fa-gem,
@@ -336,9 +335,6 @@
 }
 .fa-file-alt {
     --fa: '\e873'; /* description */
-}
-.fa-object-ungroup {
-    --fa: '\ebb6'; /* deselect */
 }
 .fa-pen-ruler {
     --fa: '\f10a'; /* design_services */
