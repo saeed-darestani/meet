@@ -112,7 +112,7 @@ body {
 }
 
 /* Room.css shrinks the join page to a 520px stacked card when there is no camera: the design keeps its layout */
-@media screen and (min-width: 769px) {
+@media screen and (min-width: 769px) and (orientation: landscape), screen and (min-width: 1025px) {
     .swal2-popup.init-modal-size:has(.init-user.no-camera) {
         width: min(1200px, 100%) !important;
     }
@@ -610,7 +610,7 @@ body {
     border: 0 !important;
     border-radius: var(--ds-radius-full, 999px) !important;
 }
-@media screen and (max-width: 560px), screen and (max-width: 768px) and (orientation: portrait) {
+@media screen and (max-width: 560px), screen and (max-width: 1024px) and (orientation: portrait) {
     .swal2-container.init-page {
         padding: 68px var(--ds-space-4, 16px) var(--ds-space-4, 16px);
     }
@@ -629,7 +629,7 @@ body {
     .swal2-popup.init-modal-size {
         grid-template-columns: minmax(0, 1fr);
         grid-template-rows: none;
-        width: min(520px, 100%) !important;
+        width: min(600px, 100%) !important;
     }
     .init-modal-size
         > :is(
@@ -2439,4 +2439,121 @@ img.quiz-avatar {
 }
 .tile-badges > * {
     pointer-events: auto;
+}
+
+/* Material 3 switch: outlined track with a small thumb when off, filled track with a large thumb when on, no ON/OFF text */
+.form-switch.form-switch-md::after,
+.form-switch.form-switch-md:has(.form-check-input:checked)::after {
+    content: none;
+}
+.form-switch.form-switch-md .form-check-input {
+    width: 52px;
+    height: 32px;
+    border-width: 2px;
+    border-radius: var(--ds-radius-full, 999px);
+    box-shadow: none;
+    transition:
+        background-position 0.2s var(--ds-ease-standard, ease),
+        background-color 0.2s var(--ds-ease-standard, ease),
+        border-color 0.2s var(--ds-ease-standard, ease);
+}
+.form-switch.form-switch-md .form-check-input:not(:checked) {
+    border-color: #8e918f;
+    background-color: #3c4043;
+    background-image: radial-gradient(circle, #8e918f 0 8px, transparent 8.5px);
+    background-size: 28px 28px;
+}
+.form-switch.form-switch-md .form-check-input:checked {
+    border-color: var(--dd-color, #8ab4f8);
+    background-color: var(--dd-color, #8ab4f8);
+    background-image: radial-gradient(circle, #062e6f 0 12px, transparent 12.5px);
+    background-size: 28px 28px;
+}
+.form-switch.form-switch-md .form-check-input:focus-visible {
+    outline: 2px solid var(--dd-color, #8ab4f8);
+    outline-offset: 2px;
+}
+
+/* Chat bubbles: no divider; on mouse devices the copy / speak / react actions float on hover like Google Chat */
+.chat .chat-history .message > hr {
+    display: none;
+}
+.chat .chat-history .message > .about-buttons button {
+    width: 28px;
+    margin: 0;
+    padding: 0;
+    border-radius: 50%;
+}
+@media (hover: hover) and (pointer: fine) {
+    .chat .chat-history .message > .about-buttons {
+        position: absolute;
+        top: -14px;
+        inset-inline-end: 8px;
+        z-index: 2;
+        display: flex;
+        gap: 2px;
+        margin: 0;
+        padding: 2px;
+        border-radius: var(--ds-radius-full, 999px);
+        background: #3c4043;
+        box-shadow:
+            0 1px 2px rgba(0, 0, 0, 0.3),
+            0 2px 6px 2px rgba(0, 0, 0, 0.15);
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.15s var(--ds-ease-standard, ease);
+    }
+    .chat .chat-history .message:is(:hover, :focus-within) > .about-buttons {
+        opacity: 1;
+        pointer-events: auto;
+    }
+}
+@media (hover: none) {
+    .chat .chat-history .message > .about-buttons {
+        display: flex;
+        gap: 4px;
+        margin-top: 6px;
+    }
+}
+
+/* Poll and About primary actions: filled pill buttons like the rest of the design */
+button.poll-primary-btn,
+button.poll-primary-btn:hover,
+#about a.about-primary-action,
+#about a.about-primary-action:hover {
+    min-height: 40px;
+    padding: 0 24px;
+    border: 0;
+    border-radius: var(--ds-radius-full, 999px);
+    background: var(--dd-color, #8ab4f8);
+    color: var(--body-bg, #202124);
+    font-size: 14px;
+    font-weight: 500;
+    filter: none;
+}
+button.poll-primary-btn:hover,
+#about a.about-primary-action:hover {
+    background: color-mix(in srgb, var(--dd-color, #8ab4f8) 90%, #fff);
+    box-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.3),
+        0 1px 3px 1px rgba(0, 0, 0, 0.15);
+}
+
+/* Shortcut tables: the fixed 18% columns are too narrow for the headers on phones */
+.shortcutsTable td i {
+    color: var(--dd-color, #8ab4f8);
+}
+@media screen and (max-width: 560px) {
+    .shortcutsTable {
+        font-size: 14px;
+    }
+    .shortcutsTable th {
+        padding: 8px 4px;
+        font-size: 12px;
+    }
+}
+
+/* Tablets: the people list covers the panel at full width, so hide the chat behind it (its header showed through) */
+.chat-app:has(> #plist:not(.hidden)[style*='width: 100%']) > .chat {
+    visibility: hidden;
 }
