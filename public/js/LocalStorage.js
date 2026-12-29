@@ -16,6 +16,7 @@ class LocalStorage {
         this.SFU_SETTINGS = {
             share_on_join: true, // popup message on join
             show_chat_on_msg: true, // show chat on new message
+            chat_on_video: '', // show new messages over the video instead of opening the chat: '' (off) | top | bottom
             transcript_show_on_msg: true, // show transcript on new message
             transcript_send_to_all: true, // send transcript to all participants
             speech_in_msg: false, // speech incoming message
@@ -39,6 +40,14 @@ class LocalStorage {
             moderator_media_cant_sharing: false, // Everyone can't share media
             moderator_media_cant_control: false, // Only presenters and the sharer can play/pause/seek/close shared media
             moderator_polls_cant_create: false, // Only presenter can create/edit/delete polls
+            moderator_chat_cant_use: false, // Only presenters can use the chat, hidden to the guests
+            moderator_polls_cant_use: false, // Only presenters can use polls and quizzes, hidden to the guests
+            moderator_whiteboard_cant_use: false, // Only presenters can open and draw on the whiteboard, guests watch
+            moderator_editor_cant_use: false, // Only presenters can open and write in the editor, guests read
+            moderator_snapshot_cant_take: false, // Only presenters can take snapshots
+            moderator_reactions_cant_send: false, // Only presenters can send emoji and GIF reactions
+            moderator_hand_cant_raise: false, // Only presenters can raise the hand
+            moderator_transcription_cant_use: false, // Only presenters can transcribe and read the transcripts
             moderator_disconnect_all_on_leave: false, // Disconnect all participants on leave room
             dominant_speaker_focus: false, // Focus on dominant speaker
             mic_noise_suppression: true, // Noise suppression using RNNoise

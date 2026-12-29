@@ -37,6 +37,11 @@ python3 join.py
 ./join.sh
 ```
 
+More in the documentation:
+
+- [All endpoints](https://docs.mirotalk.com/mirotalk-sfu/api/), with examples to [remove](https://docs.mirotalk.com/mirotalk-sfu/api/#remove-participant) or [mute](https://docs.mirotalk.com/mirotalk-sfu/api/#participant-action) a participant
+- [Choose what guests can use](https://docs.mirotalk.com/mirotalk-sfu/guest-permissions/#set-the-permissions-with-the-api) with `permissions` in the token
+
 ## Publish with WHIP (OBS, FFmpeg, GStreamer)
 
 When `WHIP_ENABLED=true`, any [WHIP (RFC 9725)](https://www.rfc-editor.org/rfc/rfc9725.html) client can publish audio/video into an **active** room. Get the room endpoint and a Bearer token bound to it:

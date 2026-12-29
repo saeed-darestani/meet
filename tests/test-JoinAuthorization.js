@@ -8,6 +8,7 @@ const sinon = require('sinon');
 const { isConfiguredPresenter } = require('../app/src/PresenterManager');
 const { findHostUser } = require('../app/src/HostUsers');
 const { createIdentity } = require('../app/src/AiAccess');
+const PeerSession = require('../app/src/PeerSession');
 const { BreakoutAccess, getBreakoutMainRoomId } = require('../app/src/BreakoutAccess');
 
 const serverSource = fs.readFileSync(path.join(__dirname, '..', 'app', 'src', 'Server.js'), 'utf8');
@@ -41,6 +42,7 @@ describe('Socket.IO join authorization', () => {
             getTimeLimit: () => null,
             broadCast: sinon.spy(),
             getSessionId: () => 'session-id',
+            getRoomNotifications: () => ({ mode: { email: 'host@example.com' }, events: { join: true } }),
             toJson: sinon.stub().returns({ id: roomId }),
             aiAccess: { setIdentity: sinon.spy() },
         };
@@ -66,6 +68,7 @@ describe('Socket.IO join authorization', () => {
             socket,
             hostCfg,
             presenters,
+            PeerSession,
             config: {},
             log: { debug() {}, warn() {}, error() {} },
             roomList: new Map([[roomId, room]]),
@@ -99,7 +102,7 @@ describe('Socket.IO join authorization', () => {
             getActiveRooms: () => [],
             getRTMPActiveStreams: () => [],
             widget: { alert: { enabled: false }, enabled: false },
-            nodemailer: { sendEmailAlert() {} },
+            nodemailer: { sendEmailAlert() {}, sendWaitingAlert: sinon.spy() },
             handleJoinWebHook: sinon.spy(),
             serverRecordingEnabled: true,
             createRecUploadToken: sinon.stub().returns('recording-token'),
@@ -219,6 +222,9 @@ describe('Socket.IO join authorization', () => {
         assert.equal(data.peer_id, state.socket.id);
         assert.match(data.peer_avatar, /^https:\/\/example\.com\/a\.png\?x=/);
         assert.doesNotMatch(data.peer_avatar, /["<>]/);
+        const [payload, notifications] = state.context.nodemailer.sendWaitingAlert.firstCall.args;
+        assert.equal(payload.room_id, 'room-a');
+        assert.equal(notifications.mode.email, 'host@example.com');
     });
 
     it('waits for the asynchronous authorization verdict before admission', async () => {

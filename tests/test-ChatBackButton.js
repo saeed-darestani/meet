@@ -70,12 +70,15 @@ describe('chat back button', () => {
         Object.assign(rc, {
             _moderator: {},
             unreadMessageCounts: {},
+            chatOnVideo: { clear: noop },
             isChatPinned: true,
             isMobileDevice: false,
             isChatPickedFromList: false,
             isChatBackBtnToList: false,
             getId,
             isAIChatDisabled: () => false,
+            isGuestFeatureOff: () => false,
+            isChatAvailable: () => true,
             setTippy: (id, content) => (tooltip = content),
         });
         for (const name of [

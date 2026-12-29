@@ -26,6 +26,7 @@ function extract(signature, end = '\n    }\n') {
 
 const METHODS = [
     'cleanMessage()',
+    'checkLineBreaks()',
     'async sendMessage()',
     "appendMessage(side, img, fromName, fromId, msg, toId, toName, msgId = '', createdAt = 0)",
     'createSelfNameLabel()',
@@ -144,6 +145,7 @@ function createClient({ room, members, connect }, id, name, storage = {}, lobby 
         sanitizeHtml: (s) => s,
         formatMsg: (s) => s,
         isPublicChatLimited: () => false,
+        isGuestFeatureOff: () => false,
         processMessage: (s) => s,
         processAIMessage: (s) => s,
         highlightCodeBlocks() {},
@@ -151,6 +153,7 @@ function createClient({ room, members, connect }, id, name, storage = {}, lobby 
         isValidAvatarURL: () => false,
         getChatImageOnlyUrl: () => null,
         setMsgAvatar() {},
+        chatOnVideo: { update() {}, delete() {} },
         stopChatTyping() {},
         needsChatTranslation: () => false,
         isChatDataChannelOpen: () => false,

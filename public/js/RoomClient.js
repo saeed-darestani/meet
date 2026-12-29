@@ -7,7 +7,7 @@
  * @link    Official Live demo: https://sfu.mirotalk.com
  * @license Open source: AGPLv3 | Commercial/closed source (official channel): https://docs.mirotalk.com/sites/sfu/
  * @author  Miroslav Pejic - miroslav.pejic.85@gmail.com
- * @version 3.1.66
+ * @version 3.1.86
  *
  */
 
@@ -19,6 +19,20 @@ const cfg = {
 const gravatarFallbacks = new Map();
 
 const PANEL_SLIDE_OUT_MS = 200; // keep in sync with .panel-slide-out in Room.css
+
+// Features the moderator can leave to the presenters only, with their rule. Files have their own check
+const guestFeatureRules = Object.freeze({
+    screen: 'screen_cant_share',
+    chat: 'chat_cant_use',
+    media: 'media_cant_sharing',
+    polls: 'polls_cant_use',
+    whiteboard: 'whiteboard_cant_use',
+    editor: 'editor_cant_use',
+    snapshot: 'snapshot_cant_take',
+    reactions: 'reactions_cant_send',
+    hand: 'hand_cant_raise',
+    transcription: 'transcription_cant_use',
+});
 
 // Same bounds as the server (app/src/RoomPolls.js LIMITS)
 const POLL_LIMITS = Object.freeze({
@@ -352,6 +366,10 @@ class RoomClient {
         this.reloadPending = false; // Set once the socket is back and the page is about to reload
         this.reconnectMediaState = null; // Audio/video/screen state captured when the connection was lost
         this.silentReconnect = false; // If true, no popup will be shown on reconnect
+        this.resumePending = false; // Connection lost: the server keeps my place in the room for a short time
+        this.mediaPathStale = false; // The device changed network: the media needs a new path
+        this.checkingConnection = false;
+        this.networkChangeTimer = null;
 
         this.cacheReconnectBannerElements();
 
@@ -382,7 +400,18 @@ class RoomClient {
             media_cant_sharing: false,
             media_cant_control: false,
             polls_cant_create: false,
+            chat_cant_use: false,
+            polls_cant_use: false,
+            whiteboard_cant_use: false,
+            editor_cant_use: false,
+            snapshot_cant_take: false,
+            reactions_cant_send: false,
+            hand_cant_raise: false,
+            transcription_cant_use: false,
         };
+
+        // Rules locked by the server owner (POLICY_*), they win over the moderator
+        this.featurePolicy = { rules: {}, recording: 'host' };
 
         // Who can use the AI assistants, as decided by the server for this peer
         this.aiAccess = {
@@ -410,6 +439,7 @@ class RoomClient {
         this.chatMessageRaw = new Map(); // msg_id -> original text of my own messages (for editing)
         this.chatRecipientsCount = 0; // other participants able to read the chat (no lobby, no virtual peers)
         this.waitingMessages = new WaitingMessages(this.room_id, filterXSS(this.peer_name));
+        this.chatOnVideo = new ChatOnVideo(({ id, name, avatar }) => this.openPrivateChat(id, name, avatar));
         this.waitingMessagesReceived = Promise.resolve();
 
         // Chat typing indicator
@@ -698,19 +728,12 @@ class RoomClient {
         this.socket.request = function request(type, data = {}, timeout = 20000) {
             return new Promise((resolve, reject) => {
                 let settled = false;
-                let timer = null;
                 const finish = (fn, arg) => {
                     if (settled) return;
                     settled = true;
-                    if (timer) clearTimeout(timer);
                     fn(arg);
                 };
-                if (timeout && timeout > 0) {
-                    timer = setTimeout(() => {
-                        finish(reject, new Error(`Request '${type}' timed out after ${timeout}ms`));
-                    }, timeout);
-                }
-                socket.emit(type, data, (response) => {
+                const handleResponse = (response) => {
                     if (response && response.error) {
                         if (response.code || typeof response.error === 'object') {
                             const error = new Error(
@@ -727,6 +750,13 @@ class RoomClient {
                     } else {
                         finish(resolve, response);
                     }
+                };
+                if (!(timeout > 0)) return socket.emit(type, data, handleResponse);
+                // Fails also when the connection is lost. A request given up while offline is not sent later
+                socket.timeout(timeout).emit(type, data, (error, response) => {
+                    if (!error) return handleResponse(response);
+                    const reason = socket.connected ? `timed out after ${timeout}ms` : 'failed, connection lost';
+                    finish(reject, new Error(`Request '${type}' ${reason}`));
                 });
             });
         };
@@ -990,6 +1020,16 @@ class RoomClient {
         await this.initTransports(this.device);
     }
 
+    // A login with its own display name replaces the typed one: the server checks who I am with the name it knows
+    adoptServerName(name) {
+        if (!name || name === this.peer_name) return;
+        console.log('07.1 ----> Name assigned by the server', { typed: this.peer_name, assigned: name });
+        this.peer_name = name;
+        this.peer_info.peer_name = name;
+        this.waitingMessages = new WaitingMessages(this.room_id, filterXSS(name));
+        setMyPeerName(name);
+    }
+
     async handleRoomInfo(room) {
         // ##########################################
         this.peers = new Map(JSON.parse(room.peers));
@@ -1013,6 +1053,7 @@ class RoomClient {
         for (let peer of Array.from(this.peers.keys()).filter((id) => id == this.peer_id)) {
             let my_peer_info = this.peers.get(peer).peer_info;
             console.log('07.1 ----> My Peer info', my_peer_info);
+            this.adoptServerName(my_peer_info.peer_name);
             isPresenter = my_peer_info.peer_presenter;
             this.peer_info.peer_presenter = isPresenter;
             this.getId('isUserPresenter').dataset.presenter = String(!!isPresenter);
@@ -1039,6 +1080,12 @@ class RoomClient {
 
             // Before the rules: a presenter applies its saved choice only where it can manage it
             if (room.aiAccess) this.handleAIAccess({ access: room.aiAccess, silent: true });
+
+            // Before the rules: a presenter that joins keeps the recording limit of the room
+            this.isRoomHostOnlyRecording = room.config.hostOnlyRecording === true;
+            this.isRoomModeratorSet = room.config.isModeratorSet === true;
+
+            if (room.featurePolicy) this.featurePolicy = room.featurePolicy;
 
             handleRules(isPresenter);
 
@@ -1079,6 +1126,15 @@ class RoomClient {
             console.log('07.1 ----> SERVER SYNC RECORDING', this.recording);
             // ###################################################################################################
 
+            // Off for everyone on this server: presenters included
+            if (isPresenter && Object.values(this.featurePolicy.rules).includes('off')) {
+                this.updateChatSaveButton();
+                this.updateFileSharingTools();
+                this.updateEditorSaveTools();
+                this.updateWhiteboardSaveButton();
+                this.updateGuestPermissions();
+            }
+
             // Handle Room moderator rules
             if (room.moderator && (!isRulesActive || !isPresenter)) {
                 console.log('07.2 ----> ROOM MODERATOR', room.moderator);
@@ -1114,11 +1170,8 @@ class RoomClient {
                     this.applyPeerNoiseSuppression(false, 'The Moderator starts your noise suppression off');
                 }
                 //
-                this._moderator.audio_cant_unmute ? hide(tabAudioDevicesBtn) : show(tabAudioDevicesBtn);
-                this._moderator.video_cant_unhide ? hide(tabVideoDevicesBtn) : show(tabVideoDevicesBtn);
-                if (this._moderator.video_cant_unhide) hide(tabVirtualBackgroundBtn);
-                if (this._moderator.video_cant_unhide) hide(tabVideoEffectsBtn);
-                updateDevicesNavLabel();
+                this.updateDeviceTabs();
+                this.updateGuestPermissions();
                 if (isParticipantsListOpen) getRoomParticipants();
             }
             // Handle Follow Me state for late joiners
@@ -1129,6 +1182,7 @@ class RoomClient {
             this.chatGPTEnabled = room.chatGPTEnabled || false;
             this.chatGPTTimeout = room.chatGPTTimeout || 120000;
             this.deepSeekTimeout = room.deepSeekTimeout || 120000;
+            this.geoLocationMode = room.geoLocationMode;
             this.remoteControlEnabled = room.remoteControlEnabled || false;
             this.remoteControlDownloadUrl = room.remoteControlDownloadUrl;
             // Whisper server-side transcription
@@ -1386,10 +1440,12 @@ class RoomClient {
                     break;
                 case 'connected':
                     console.log('✅ Producer Transport connected', { id: transport.id });
+                    if (this.resumePending) this.showReconnectAlert();
                     break;
                 case 'disconnected':
                     console.warn('⚠️ Producer Transport disconnected', { id: transport.id });
                     console.warn('⚠️ Producer Attempting ICE restart...');
+                    this.handleMediaInterrupted();
                     try {
                         await this.restartTransportWithRetry(transport, 'Producer');
                     } catch (error) {
@@ -1398,6 +1454,7 @@ class RoomClient {
                     break;
                 case 'failed':
                     console.warn('❌ Producer Transport failed', { id: transport.id });
+                    this.handleMediaInterrupted();
                     this.handleTransportLost('producer');
                     break;
                 default:
@@ -1469,10 +1526,12 @@ class RoomClient {
                     break;
                 case 'connected':
                     console.log('✅ Consumer Transport connected', { id: transport.id });
+                    if (this.resumePending) this.showReconnectAlert();
                     break;
                 case 'disconnected':
                     console.warn('⚠️ Consumer Transport disconnected', { id: transport.id });
                     console.warn('⚠️ Consumer Attempting ICE restart...');
+                    this.handleMediaInterrupted();
                     try {
                         await this.restartTransportWithRetry(transport, 'Consumer');
                     } catch (error) {
@@ -1481,6 +1540,7 @@ class RoomClient {
                     break;
                 case 'failed':
                     console.warn('❌ Consumer Transport failed', { id: transport.id });
+                    this.handleMediaInterrupted();
                     this.handleTransportLost('consumer');
                     break;
                 default:
@@ -1507,6 +1567,8 @@ class RoomClient {
 
     async restartTransportIce(transport, type) {
         if (!transport || typeof transport !== 'object' || transport.closed) return false;
+        // The media can come back by itself, otherwise resumeMedia restarts it once reconnected
+        if (this.resumePending) return false;
 
         try {
             console.warn(`🔄 ${type} Restarting ICE...`, {
@@ -1709,7 +1771,8 @@ class RoomClient {
             // abort if the room was exited / closed / the socket dropped while recovering
             if (!this._isConnected || this.serverRestarting || this.reloadPending) {
                 console.warn(`↩️ ${kind} recovery aborted: no longer connected`);
-                releaseProducerSnapshot();
+                // Keep the media to send: resumeMedia recovers the transport once reconnected
+                if (!this.resumePending) releaseProducerSnapshot();
                 this[recoveringFlag] = false;
                 return;
             }
@@ -1904,7 +1967,8 @@ class RoomClient {
         this.socket.on('refreshParticipantsCount', this.handleRefreshParticipantsCount);
         this.socket.on('ipCameraStatus', this.handleIpCameraStatus);
         this.socket.on('ipCameraList', this.handleIpCameraList);
-        this.socket.on('newProducers', this.handleNewProducers);
+        // The server sends also the event number, it must not be taken as the reconcile flag
+        this.socket.on('newProducers', (data) => this.handleNewProducers(data));
         this.socket.on('newDataProducer', this.handleNewDataProducer);
         this.socket.on('dataConsumerClosed', this.handleDataConsumerClosed);
         this.socket.on('message', this.handleMessage);
@@ -1953,6 +2017,7 @@ class RoomClient {
         this.socket.on('chatTyping', this.handleChatTyping);
         this.socket.on('deleteChatMessage', this.handleDeleteChatMessage);
         this.socket.on('editChatMessage', this.handleEditChatMessage);
+        this.initNetworkEvents();
     }
 
     // ####################################################
@@ -1961,6 +2026,7 @@ class RoomClient {
 
     handleSocketConnect = () => {
         console.log('SocketOn Connected to signaling server!');
+        if (this.resumePending) return this.resumeSession();
         // Manual reconnect after a planned server restart emits 'connect' instead of 'reconnect'
         if (this.serverRestarting && !this._isConnected) this.handleReconnect();
     };
@@ -1986,6 +2052,8 @@ class RoomClient {
 
     handleSocketReconnect = () => {
         console.log('SocketOn Reconnected to signaling server!');
+        // Handled on 'connect', once the server told who I am
+        if (this.resumePending) return;
         this.handleReconnect();
     };
 
@@ -2053,8 +2121,9 @@ class RoomClient {
 
     handleNewProducers = async (data, reconcile = false) => {
         // newProducers can arrive while the device/transports are still loading during join;
-        // joinAllowed() requests all producers (getProducers) right after that setup completes
-        if (!this.device || !this.consumerTransport) {
+        // joinAllowed() requests all producers (getProducers) right after that setup completes.
+        // Same with a dead transport: its recovery consumes everyone again
+        if (!this.device || !this.consumerTransport || this.consumerTransport.closed) {
             console.debug('Device or consumer transport not ready yet, skipping newProducers', data);
             return;
         }
@@ -2145,6 +2214,7 @@ class RoomClient {
         const isPublicMessage = data.to_peer_id === 'all';
         const isAIMessage = ['ChatGPT', 'DeepSeek'].includes(data.to_peer_id);
         if (!isAIMessage) {
+            if (this.isGuestFeatureOff('chat')) return;
             if (isPublicMessage && this._moderator.chat_cant_publicly) {
                 console.warn('Dropping public message: disabled by moderator', data);
                 return;
@@ -2175,6 +2245,8 @@ class RoomClient {
             this.syncBroadcastPeers();
             refreshSoundEventSwitches();
         }
+        if (action === 'hostOnlyRecordingOn') this.syncHostOnlyRecording(true);
+        if (action === 'hostOnlyRecordingOff') this.syncHostOnlyRecording(false);
         this.roomAction(action, false);
     };
 
@@ -2305,10 +2377,12 @@ class RoomClient {
     };
 
     handleUpdatePolls = (data) => {
+        if (this.isGuestFeatureOff('polls')) return;
         this.pollsUpdate(data);
     };
 
     handleQuiz = (data) => {
+        if (this.isGuestFeatureOff('polls')) return;
         // The snapshot can arrive before the buttons are wired
         this.initQuizzes();
         this.roomQuizzes?.handle(data);
@@ -2582,7 +2656,25 @@ class RoomClient {
         hide();
     }
 
+    // The call goes on: tell what is happening without covering it
+    showCallContinuesAlert() {
+        const t = (text, ns) => window.i18n?.t(text, ns) || text;
+        this.renderReconnectBanner({
+            title: 'Connection interrupted',
+            message: t(
+                'Connection to the server was interrupted. Your call may continue while we reconnect.',
+                'dialogs'
+            ),
+            icon: 'fa-solid fa-plug',
+            state: 'reconnecting',
+            showSpinner: true,
+            blockUi: false,
+        });
+    }
+
     showReconnectAlert(reason) {
+        if (this.resumePending && this.isMediaFlowing()) return this.showCallContinuesAlert();
+
         this.renderReconnectBanner({
             title: 'Connection interrupted',
             message: this.getDisconnectReasonMessage(reason),
@@ -2594,17 +2686,15 @@ class RoomClient {
     }
 
     showServerRestartAlert(meta = 'Reconnecting automatically') {
-        const message =
-            'MiroTalk is updating. You may be disconnected briefly while the server restarts. Please reconnect in a moment.';
+        const t = (text, ns) => window.i18n?.t(text, ns) || text;
         this.renderReconnectBanner({
-            title: 'Updating MiroTalk',
-            message:
-                window.i18n?.t(
-                    'MiroTalk is updating. You may be disconnected briefly while the server restarts. Please reconnect in a moment.',
-                    'dialogs'
-                ) || message,
+            title: t('{name} is updating', 'dialogs').replace('{name}', () => BRAND.app?.name || 'MiroTalk SFU'),
+            message: [
+                t("We're applying improvements, and you'll be reconnected shortly.", 'dialogs'),
+                t('Thanks for your understanding!', 'dialogs'),
+            ].join('\n\n'),
             meta,
-            icon: 'fa-solid fa-server',
+            icon: 'fa-solid fa-arrows-rotate',
             state: 'planned',
             showSpinner: true,
         });
@@ -2659,6 +2749,21 @@ class RoomClient {
 
     handleDisconnect(reason) {
         this.saveReconnectMediaState();
+
+        if (this.canResumeSession(reason)) {
+            console.log('Connection lost, the call goes on while reconnecting', { reason });
+            this.resumePending = true;
+            this._isConnected = false;
+            this.showReconnectAlert(reason);
+            return;
+        }
+
+        this.endSession(reason);
+    }
+
+    // The room has to be joined again, with a page reload
+    endSession(reason) {
+        this.resumePending = false;
         endRoomSession();
 
         window.localStorage.isReconnected = true;
@@ -2682,10 +2787,173 @@ class RoomClient {
         this.showReconnectAlert(reason);
     }
 
+    canResumeSession(reason) {
+        return !this.serverRestarting && !['io server disconnect', 'io client disconnect'].includes(reason);
+    }
+
+    isMediaFlowing() {
+        return [this.producerTransport, this.consumerTransport].some(
+            (transport) => transport?.connectionState === 'connected'
+        );
+    }
+
+    async resumeSession() {
+        let session;
+        try {
+            const transport_ids = [this.producerTransport, this.consumerTransport]
+                .filter((transport) => transport && !transport.closed)
+                .map(({ id }) => id);
+            session = await this.socket.request('resumeSession', { transport_ids }, 10000);
+        } catch (error) {
+            // Lost again: the next connection takes care of it
+            if (!this.socket.connected) return;
+            console.warn('The server did not keep my place in the room, join again', error);
+            this.endSession('resume failed');
+            return this.handleReconnect();
+        }
+
+        console.log('Session resumed', session);
+        this.resumePending = false;
+        this._isConnected = true;
+        this.reconnectMediaState = null;
+        this.closeReconnectAlert(true, '');
+
+        participantsCount = session.peer_counts;
+        this.updateChatRecipientsCount(session.chat_peer_counts);
+
+        // Waiting in the lobby
+        if (!this.device) return;
+
+        await this.syncSession(session);
+        await this.reconcileConsumers();
+        this.socket.emit('getDataProducers');
+        await this.resumeMedia();
+    }
+
+    // Requests sent while the connection was being lost may not have reached the server
+    async syncSession({ producers, peer_audio, peer_hand }) {
+        const isMine = (id) => this.producers.has(id) || VideoAI.avatarProducers.some((producer) => producer.id === id);
+        for (const { id, paused, type } of producers) {
+            if (!isMine(id)) {
+                // Being replaced
+                if (this.recoveringProducer) continue;
+                this.socket.emit('producerClosed', {
+                    peer_name: this.peer_name,
+                    producer_id: id,
+                    type,
+                    status: this.producerLabel.has(type),
+                });
+                continue;
+            }
+            const producer = this.producers.get(id);
+            if (!producer || producer.paused === paused) continue;
+            await this.socket
+                .request(producer.paused ? 'pauseProducer' : 'resumeProducer', { producer_id: id, type })
+                .catch((error) => console.warn('Unable to align the producer', { type, error }));
+        }
+
+        const { peer_audio: my_audio, peer_hand: my_hand } = this.peer_info;
+        if (!!my_audio !== !!peer_audio) this.sendPeerInfo('audio', !!my_audio);
+        if (!!my_hand !== !!peer_hand) this.sendPeerInfo('hand', !!my_hand);
+    }
+
+    sendPeerInfo(type, status) {
+        this.socket.emit('updatePeerInfo', {
+            room_id: this.room_id,
+            peer_name: this.peer_name,
+            peer_id: this.peer_id,
+            type,
+            status,
+            broadcast: true,
+        });
+    }
+
+    async resumeMedia() {
+        const isStale = this.mediaPathStale;
+        this.mediaPathStale = false;
+        const restart = async (kind, transport, restartIce) => {
+            if (!transport) return;
+            // Dead while offline, when no recovery could run
+            if (transport.closed || transport.connectionState === 'failed') return this.handleTransportLost(kind);
+            if (isStale || transport.connectionState === 'disconnected') return restartIce();
+        };
+        await Promise.all([
+            restart('producer', this.producerTransport, () => this.restartProducerIce()),
+            restart('consumer', this.consumerTransport, () => this.restartConsumerIce()),
+        ]);
+    }
+
+    // A dead connection (e.g. the device changed network) is noticed only after the ping timeout: ask the server for
+    // an answer now, and reconnect without it.
+    async checkConnection() {
+        if (!this.socket?.connected || this.checkingConnection) return false;
+        this.checkingConnection = true;
+        const socketEngine = this.socket.io.engine;
+        const isAlive = await new Promise((resolve) =>
+            this.socket.timeout(3000).emit('getPeerCounts', {}, (error) => resolve(!error))
+        );
+        this.checkingConnection = false;
+        if (!isAlive && this.socket.connected && this.socket.io.engine === socketEngine) {
+            console.warn('Signaling server not answering, reconnect');
+            socketEngine.close();
+        }
+        return isAlive;
+    }
+
+    handleMediaInterrupted() {
+        // If my network changed the signaling connection is dead too
+        this.resumePending ? this.showReconnectAlert() : this.checkConnection();
+    }
+
+    // The media paths in use are gone, even if the browser still shows them as connected for some seconds
+    async handleNetworkChange() {
+        // Not active: I left, or the server closed my session
+        if (!this.socket?.active) return;
+        console.log('Network changed');
+        this.mediaPathStale = true;
+        if (!this.socket.connected) {
+            if (this.resumePending) this.reconnectNow();
+            return;
+        }
+        // While resuming, the media is restarted at the end of it
+        if ((await this.checkConnection()) && !this.resumePending) await this.resumeMedia();
+    }
+
+    // Without waiting for the next attempt
+    reconnectNow() {
+        this.socket.disconnect().connect();
+    }
+
+    initNetworkEvents() {
+        // Many events come together for the same change
+        const onChange = () => {
+            clearTimeout(this.networkChangeTimer);
+            this.networkChangeTimer = setTimeout(() => this.handleNetworkChange(), 300);
+        };
+        window.addEventListener('online', onChange);
+
+        // Its other properties (speed, latency) change all the time on the same network
+        const connection = navigator.connection;
+        let networkType = connection?.type;
+        connection?.addEventListener?.('change', () => {
+            if (connection.type === networkType) return;
+            networkType = connection.type;
+            if (networkType !== 'none') onChange();
+        });
+
+        // Back from the background, where the page may have been suspended
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden || !this.socket?.active) return;
+            if (this.socket.connected) this.checkConnection();
+            else if (this.resumePending) this.reconnectNow();
+        });
+    }
+
     handleServerRestart() {
         if (this.serverRestarting) return;
         this.saveReconnectMediaState();
         this.serverRestarting = true;
+        this.resumePending = false;
         // Stop media recovery flows: the server is going away on purpose, the page reloads once it is back
         this._isConnected = false;
         this.maxReconnectAttempts = this.serverRestartReconnectAttempts;
@@ -2716,6 +2984,7 @@ class RoomClient {
 
     handleReconnectFailed() {
         if (!this._isConnected) {
+            if (this.resumePending) this.endSession('reconnect failed');
             this.closeReconnectAlert();
             this.showMaxAttemptsAlert();
         }
@@ -2729,6 +2998,8 @@ class RoomClient {
             return;
         }
 
+        if (this.resumePending && this.isMediaFlowing()) return this.showCallContinuesAlert();
+
         this.renderReconnectBanner({
             title: 'Reconnecting',
             message: 'Trying to restore your room connection.',
@@ -2739,7 +3010,7 @@ class RoomClient {
         });
     }
 
-    closeReconnectAlert(showRestoredState = false) {
+    closeReconnectAlert(showRestoredState = false, meta = 'Reloading') {
         if (this.reconnectAlert) {
             this.reconnectAlert.close();
             this.reconnectAlert = null;
@@ -2753,7 +3024,7 @@ class RoomClient {
         this.renderReconnectBanner({
             title: 'Back online',
             message: 'Connection restored.',
-            meta: 'Reloading',
+            meta,
             icon: 'fa-solid fa-wifi',
             state: 'restored',
             showSpinner: false,
@@ -3004,7 +3275,7 @@ class RoomClient {
         }
         updateMediaUnavailableUI();
 
-        if (this.joinRoomWithScreen && !this._moderator.screen_cant_share) {
+        if (this.joinRoomWithScreen && !this.isGuestFeatureOff('screen')) {
             // The pre-join capture may have been ended by the browser/OS meanwhile (mobile)
             if (initStream?.getVideoTracks()[0]?.readyState === 'live') {
                 await this.produce(mediaType.screen, null, false, true);
@@ -3023,6 +3294,15 @@ class RoomClient {
 
     isVideoLockedByModerator() {
         return !!this._moderator.video_cant_unhide && !isPresenter;
+    }
+
+    updateDeviceTabs() {
+        const isVideoLocked = this.isVideoLockedByModerator();
+        this.isAudioLockedByModerator() ? hide(tabAudioDevicesBtn) : show(tabAudioDevicesBtn);
+        isVideoLocked ? hide(tabVideoDevicesBtn) : show(tabVideoDevicesBtn);
+        if (isVideoLocked) hide(tabVirtualBackgroundBtn);
+        if (isVideoLocked) hide(tabVideoEffectsBtn);
+        updateDevicesNavLabel();
     }
 
     async pauseAudioProducer() {
@@ -3118,7 +3398,10 @@ class RoomClient {
                 stream = screen
                     ? await navigator.mediaDevices.getDisplayMedia(mediaConstraints)
                     : await navigator.mediaDevices.getUserMedia(mediaConstraints);
-                if (video) cameraStream = stream;
+                if (video) {
+                    cameraStream = stream;
+                    await this.limitVideoQualityToCamera(cameraStream);
+                }
 
                 // Handle Virtual Background and Blur using MediaPipe
                 if (video && isMediaStreamTrackAndTransformerSupported) {
@@ -4129,6 +4412,35 @@ class RoomClient {
         };
     }
 
+    // Offer only the video qualities the camera supports (all of them when the browser can't tell)
+    async limitVideoQualityToCamera(stream) {
+        const videoTrack = stream.getVideoTracks()[0];
+        const { width, height } = videoTrack?.getCapabilities?.() || {};
+        // Width and height can be swapped on mobile: compare the long and the short side
+        const maxSides = [width?.max || Infinity, height?.max || Infinity];
+        const maxLong = Math.max(...maxSides);
+        const maxShort = Math.min(...maxSides);
+        const resolutionMap = this.getResolutionMap();
+
+        for (const option of videoQuality.options) {
+            const resolution = resolutionMap[option.value];
+            const unsupported =
+                !!resolution && (Math.max(...resolution) > maxLong || Math.min(...resolution) > maxShort);
+            option.hidden = unsupported;
+            option.disabled = unsupported; // Safari still lists hidden options
+        }
+
+        if (!videoQuality.options[videoQuality.selectedIndex]?.disabled) return;
+
+        // The new camera can't do the selected quality
+        videoQuality.value = 'default';
+        try {
+            await videoTrack.applyConstraints(this.getVideoConstraints().video);
+        } catch (err) {
+            console.warn('Unable to apply the default video quality', err);
+        }
+    }
+
     getVideoConstraints(deviceId) {
         const selectedValue = this.getSelectedIndexValue(videoFps);
         const customFrameRate = parseInt(selectedValue, 10);
@@ -4401,6 +4713,13 @@ class RoomClient {
         return badges;
     }
 
+    // Same time as in the menu bar, in the tile corner while the controls are centered
+    createTileSessionTime() {
+        const time = document.createElement('span');
+        time.className = 'current-session-time notranslate tile-session-time';
+        return time;
+    }
+
     createVideoLoader(id) {
         const loader = document.createElement('div');
         loader.id = id;
@@ -4542,7 +4861,7 @@ class RoomClient {
 
                 vb = document.createElement('div');
                 vb.id = id + '__vb';
-                vb.className = 'videoMenuBar hidden';
+                vb.className = `videoMenuBar ${isScreen ? '' : 'tile-center-bar '}hidden`;
 
                 pip = this.createButton(id + '__pictureInPicture', html.pip);
                 ha = this.createButton(id + '__hideALL', html.hideALL + ' focusMode');
@@ -4674,6 +4993,7 @@ class RoomClient {
                 d.appendChild(p);
 
                 d.appendChild(vb);
+                !isScreen && d.appendChild(this.createTileSessionTime());
                 d.appendChild(this.createTileBadges(au, i, BUTTONS.producerVideo.muteAudioButton));
                 vb.addEventListener('click', (e) => e.stopPropagation());
 
@@ -5089,6 +5409,9 @@ class RoomClient {
                 this.removeConsumer(createdConsumer.id, createdConsumer.kind);
             }
 
+            // Connection lost meanwhile: consumed again once it is back
+            if (this.resumePending) return;
+
             popupHtmlMessage(null, image.network, 'Consume', error, 'center', false, false);
         } finally {
             this.consumingProducers.delete(producer_id);
@@ -5269,6 +5592,8 @@ class RoomClient {
                             peer_avatar: producerIdentity.peer_avatar,
                         };
                         console.log('DataChannel chat message received', msg);
+                        // The server can't filter this channel: while the chat is left to the presenters they don't use it
+                        if (this.isChatForPresenters()) return;
                         // Drop messages that violate current moderator restrictions
                         const isPublicMessage = msg.to_peer_id === 'all';
                         const isAIMessage = ['ChatGPT', 'DeepSeek'].includes(msg.to_peer_id);
@@ -5450,7 +5775,7 @@ class RoomClient {
 
                 vb = document.createElement('div');
                 vb.id = id + '__vb';
-                vb.className = 'videoMenuBar hidden';
+                vb.className = `videoMenuBar ${remoteIsScreen ? '' : 'tile-center-bar '}hidden`;
 
                 eDiv = document.createElement('div');
                 eDiv.className = 'navbar-dropdown';
@@ -5929,7 +6254,7 @@ class RoomClient {
 
         vb = document.createElement('div');
         vb.id = peer_id + '__vb';
-        vb.className = 'videoMenuBar hidden';
+        vb.className = 'videoMenuBar tile-center-bar hidden';
 
         eDiv = document.createElement('div');
         eDiv.className = 'navbar-dropdown';
@@ -6054,6 +6379,7 @@ class RoomClient {
         d.appendChild(pm);
 
         d.appendChild(vb);
+        if (!remotePeer) d.appendChild(this.createTileSessionTime());
         d.appendChild(this.createTileBadges(canInteract ? au : null, h, BUTTONS.videoOff.muteAudioButton));
         vb.addEventListener('click', (e) => e.stopPropagation());
 
@@ -6250,10 +6576,15 @@ class RoomClient {
                 this.socket.io.off('reconnect_attempt');
                 this.socket.io.off('reconnect');
                 this.socket.io.off('reconnect_failed');
+                // Not a lost connection: the server must not wait for me
+                this.socket.disconnect();
             }
         };
 
-        if (!offline) {
+        if (!offline && !this.socket.connected) {
+            clean();
+            this.event(_EVENTS.exitRoom);
+        } else if (!offline) {
             this.socket
                 .request('exitRoom')
                 .then((e) => console.log('Exit Room', e))
@@ -7281,10 +7612,12 @@ class RoomClient {
 
     // Center the horizontal buttons bar over the video area when a side panel is pinned
     updateButtonsBarPinnedOffset() {
-        if (this.isMobileDevice || this.btnsBarPosition !== 'horizontal') return;
-        const panelWidth = this.getPinnedSidePanelWidth();
-        const left = panelWidth ? `${(100 - panelWidth) / 2}%` : '50%';
-        document.documentElement.style.setProperty('--bottom-btns-left', left);
+        if (!this.isMobileDevice && this.btnsBarPosition === 'horizontal') {
+            const panelWidth = this.getPinnedSidePanelWidth();
+            const left = panelWidth ? `${(100 - panelWidth) / 2}%` : '50%';
+            document.documentElement.style.setProperty('--bottom-btns-left', left);
+        }
+        if (typeof syncButtonsBarSize === 'function') syncButtonsBarSize();
     }
 
     // ####################################################
@@ -8010,6 +8343,7 @@ class RoomClient {
 
     refreshVideoPinLayout() {
         this.updateButtonsBarPinnedOffset();
+        document.documentElement.style.setProperty('--side-panel-width', `${this.getPinnedSidePanelWidth()}%`);
         if (this.isVideoPinned) this.toggleVideoPin(pinVideoPosition.value);
     }
 
@@ -8171,19 +8505,23 @@ class RoomClient {
         proxyButton.removeAttribute('style');
         proxyButton.addEventListener('click', () => sourceButton.click());
         // Toggle buttons (pin, focus, PiP, privacy) mark their on state by coloring the source button
-        return this.createDropdownItem(
+        const item = this.createDropdownItem(
             proxyButton,
             label,
             dropdownContent,
             false,
             () => sourceButton.style.color === 'var(--state-on)'
         );
+        // No duplicate in the menu while the menu bar has room for the button itself
+        if (tier === 'compact') item._isInBar = () => sourceButton.getClientRects().length > 0;
+        return item;
     }
 
     refreshDropdownActiveItems(dropdownContent) {
         if (!dropdownContent) return;
         dropdownContent.querySelectorAll('.navbar-dropdown-item').forEach((item) => {
             if (typeof item._isActive === 'function') item.classList.toggle('active', !!item._isActive());
+            if (typeof item._isInBar === 'function') item.classList.toggle('in-bar', item._isInBar());
         });
     }
 
@@ -8216,6 +8554,7 @@ class RoomClient {
 
     handleDropdownEvents(dropdownDiv, dropdownBtn, dropdownContent) {
         let closeTimer = null;
+        let openTimer = null;
 
         const positionDropdown = () => {
             const gap = 2;
@@ -8248,6 +8587,7 @@ class RoomClient {
         dropdownContent._positionDropdown = positionDropdown;
 
         const showDropdown = () => {
+            clearTimeout(openTimer);
             if (closeTimer) {
                 clearTimeout(closeTimer);
                 closeTimer = null;
@@ -8272,11 +8612,17 @@ class RoomClient {
             }, 200);
         };
 
-        // Desktop: open on hover
-        dropdownDiv.addEventListener('mouseenter', () => showDropdown());
+        // Desktop: open on hover. In the center of the video, not when the mouse is only crossing the tile
+        dropdownDiv.addEventListener('mouseenter', () => {
+            if (!dropdownDiv.closest('.tile-center-bar')) return showDropdown();
+            clearTimeout(openTimer);
+            openTimer = setTimeout(showDropdown, 150);
+        });
+        dropdownBtn.addEventListener('click', () => showDropdown());
 
         // Close with delay when mouse leaves both the button and the dropdown content
         dropdownDiv.addEventListener('mouseleave', (e) => {
+            clearTimeout(openTimer);
             if (!dropdownContent.contains(e.relatedTarget)) {
                 scheduleClose();
             }
@@ -8337,12 +8683,15 @@ class RoomClient {
             if (!videoBar.classList.contains('hidden')) return;
             show(videoBar);
             // A kept-visible bar is already on screen, replaying the entrance would only flicker
-            if (!isKeptVisible()) animateCSS(videoBar, 'fadeInDown');
+            if (isKeptVisible()) return;
+            animateCSS(videoBar, videoBar.classList.contains('tile-center-bar') ? 'fadeIn' : 'fadeInDown');
         };
 
         const hideBar = () => {
             cancelHide();
             menus.forEach((menu) => menu.classList.remove('show'));
+            // Another tile took over while this one was waiting to hide: leave its bar alone
+            if (videoBar.classList.contains('hidden')) return;
             setCamerasBorderNone();
             hideVideoMenuBar('ALL');
         };
@@ -8431,6 +8780,7 @@ class RoomClient {
         let btnTs = this.getId(tsId);
         if (btnTs && videoPlayer) {
             btnTs.addEventListener('click', () => {
+                if (this.isGuestFeatureBlocked('snapshot')) return;
                 if (videoPlayer.classList.contains('videoCircle')) {
                     return this.userLog('info', 'SnapShoot not allowed if video on privacy mode', 'top-end');
                 }
@@ -8679,7 +9029,7 @@ class RoomClient {
     }
 
     async toggleChat(fromParticipants = false, silent = false) {
-        if (!fromParticipants && !BUTTONS.main.chatButton) return;
+        if (!fromParticipants && !this.isChatAvailable()) return;
         const chatRoom = this.getId('chatRoom');
         // a pinned chat slides away while the video grid glides back; it is hidden when done
         const slideOut = this.isChatOpen && this.isChatPinned && this.canSidePanelSlideOut();
@@ -8762,7 +9112,7 @@ class RoomClient {
             return;
         }
 
-        if (!BUTTONS.main.chatButton && isParticipantsListHidden && fromUser) {
+        if (!this.isChatAvailable() && isParticipantsListHidden && fromUser) {
             // User clicked X button: close the entire chat panel
             elemDisplay(chat.id, false);
             this.updateChatFooterVisibility();
@@ -8780,7 +9130,7 @@ class RoomClient {
         const plist = this.getId('plist');
         const chat = this.getId('chat');
         const isParticipantsListHidden = !this.isPlistOpen();
-        if (!BUTTONS.main.chatButton) {
+        if (!this.isChatAvailable()) {
             elemDisplay(chat.id, false);
             if (!isParticipantsListHidden) {
                 plist.style.width = '100%';
@@ -8811,7 +9161,7 @@ class RoomClient {
             // Chat is being opened solely to display the participants list
             this.isChatOpenedByParticipantsBtn = true;
             await this.toggleChat(true);
-            if (!BUTTONS.main.chatButton) {
+            if (!this.isChatAvailable()) {
                 elemDisplay('chat', false);
             }
         }
@@ -8941,8 +9291,7 @@ class RoomClient {
                     this.chatMaximize();
                 },
                 pin: () => {
-                    const showParticipants =
-                        this.isPlistOpen() && (this.isParticipantsOpen || !BUTTONS.main.chatButton);
+                    const showParticipants = this.isPlistOpen() && (this.isParticipantsOpen || !this.isChatAvailable());
                     this.isChatMaximized = false;
                     hide(chatMinButton);
                     BUTTONS.chat.chatMaxButton && show(chatMaxButton);
@@ -9087,11 +9436,15 @@ class RoomClient {
     }
 
     /**
-     * New messages don't open the chat: switched off, or another panel is docked in its place
+     * New messages don't open the chat: switched off, shown over the video, or another panel is docked in its place
      * @returns {boolean}
      */
     isChatKeptClosed() {
-        return !this.showChatOnMessage || (!this.isChatOpen && (this.isRestoringSidePanel || this.isAnyPanelPinned()));
+        return (
+            !this.showChatOnMessage ||
+            this.chatOnVideo.isOn() ||
+            (!this.isChatOpen && (this.isRestoringSidePanel || this.isAnyPanelPinned()))
+        );
     }
 
     // A message being written in the docked panel: a panel that opens by itself must not take its place
@@ -9518,7 +9871,6 @@ class RoomClient {
         this.chatDraftPeerId = peer_id;
         chatMessage.value = text;
         isChatPasteTxt = isPasted;
-        chatMessage.setAttribute('rows', '1');
         this.checkLineBreaks();
         updateChatCharCount();
     }
@@ -9534,6 +9886,7 @@ class RoomClient {
         isChatPasteTxt = false;
         this.sendMessage();
         chatMessage.value = draft;
+        this.checkLineBreaks();
     }
 
     addEmojiToMsg(data) {
@@ -9544,7 +9897,7 @@ class RoomClient {
     cleanMessage() {
         this.stopChatTyping();
         chatMessage.value = '';
-        chatMessage.setAttribute('rows', '1');
+        this.checkLineBreaks();
         const charCount = this.getId('chatCharCount');
         if (charCount) {
             charCount.textContent = '';
@@ -9559,6 +9912,8 @@ class RoomClient {
                 chatMessage.value += text;
                 isChatPasteTxt = true;
                 this.checkLineBreaks();
+                updateChatCharCount();
+                if (!isMobileDevice) chatMessage.focus();
             })
             .catch((err) => {
                 console.error('Failed to read clipboard contents: ', err);
@@ -9850,7 +10205,12 @@ class RoomClient {
                     console.log('Send message:', data);
 
                     // Try DataChannel for public messages, fallback to signaling
-                    if (isPublicMessage && this.useDataChannel && this.isChatDataChannelOpen()) {
+                    if (
+                        isPublicMessage &&
+                        this.useDataChannel &&
+                        !this.isChatForPresenters() &&
+                        this.isChatDataChannelOpen()
+                    ) {
                         const dcMsg = {
                             type: 'chat',
                             room_id: data.room_id,
@@ -10053,6 +10413,7 @@ class RoomClient {
     }
 
     async sendMessageTo(to_peer_id, to_peer_name) {
+        if (this.isGuestFeatureBlocked('chat')) return;
         if (!this.thereAreParticipants()) {
             isChatPasteTxt = false;
             this.cleanMessage();
@@ -10079,7 +10440,7 @@ class RoomClient {
             this.isBroadcastGuest() &&
             this.isChatOpen &&
             this.showChatOnMessage &&
-            BUTTONS.main.chatButton &&
+            this.isChatAvailable() &&
             this.chatPeerId === 'all' &&
             !chatMessage.value.trim() &&
             !isListOverChat
@@ -10091,7 +10452,8 @@ class RoomClient {
      * One notice at a time, who writes meanwhile is grouped in the next one.
      */
     notifyPrivateMessage({ peer_id, peer_name, peer_avatar }) {
-        if (!isBroadcastingEnabled || !this.isChatOpen || !this.showChatOnMessage || !BUTTONS.main.chatButton) return;
+        if (this.chatOnVideo.isOn()) return;
+        if (!isBroadcastingEnabled || !this.isChatOpen || !this.showChatOnMessage || !this.isChatAvailable()) return;
         if (this.privateNoticeShown?.has(peer_id)) return;
         this.privateNoticeWaiting.set(peer_id, { peer_id, peer_name, peer_avatar });
         this.showPrivateMessageNotice();
@@ -10186,10 +10548,11 @@ class RoomClient {
         );
         if (data.waiting_id) this.setWaitingId(this.getChatMessageElement(data.msg_id), data.waiting_id);
 
-        if (!this.showChatOnMessage || (toggleChat && isKeptClosed)) {
+        const isOnVideo = this.chatOnVideo.isOn();
+        if (!isOnVideo && (!this.showChatOnMessage || (toggleChat && isKeptClosed))) {
             this.userLog('info', `💬 New message from: ${data.peer_name}`, 'top-end');
         }
-        if (toggleChat && isKeptClosed && this.showChatOnMessage) {
+        if (!isOnVideo && toggleChat && isKeptClosed && this.showChatOnMessage) {
             const peer = isPublicMessage
                 ? { id: 'all', name: 'all', avatar: '' }
                 : { id: data.peer_id, name: data.peer_name, avatar: data.peer_avatar || '' };
@@ -10210,6 +10573,14 @@ class RoomClient {
             this.unreadMessageCounts[messagePeerId] = (this.unreadMessageCounts[messagePeerId] || 0) + 1;
             this.updateUnreadCountBadge(messagePeerId);
             if (toggleChat && !isPublicMessage) this.notifyPrivateMessage(data);
+            if (toggleChat && isOnVideo) {
+                this.chatOnVideo.show({
+                    msgId: data.msg_id,
+                    peer: { id: data.peer_id, name: data.peer_name, avatar: data.peer_avatar || '' },
+                    isPrivate: !isPublicMessage,
+                    html: this.processMessage(filterXSS(data.peer_msg)),
+                });
+            }
         }
 
         const participantsList = this.getId('participantsList');
@@ -10878,6 +11249,7 @@ class RoomClient {
         msgEl.remove();
         this.chatMessages = this.chatMessages.filter((m) => m.elementId !== msgEl.id);
         this.chatMessageRaw.delete(msgId);
+        this.chatOnVideo.delete(msgId);
         this.saveChatHistory();
         updateChatEmptyNotice();
     }
@@ -10991,6 +11363,7 @@ class RoomClient {
         const getMsg = filterXSS(peerMsg);
         textEl.innerHTML = this.processMessage(getMsg);
         hljs.highlightAll();
+        this.chatOnVideo.update(msgEl.getAttribute('data-msg-id'), textEl.innerHTML);
 
         // An edit can turn text into an image URL (or back): keep Speech in sync with the content.
         const speechBtn = msgEl.querySelector('button[id^="msg-speech-"]');
@@ -11211,11 +11584,14 @@ class RoomClient {
         return (message.match(/\n/g) || []).length;
     }
 
+    // Fit the chat input to its text: one line when empty, then it grows up to the CSS max-height
     checkLineBreaks() {
-        chatMessage.style.height = '';
-        if (this.getLineBreaks(chatMessage.value) > 0 || chatMessage.value.length > 50) {
-            chatMessage.setAttribute('rows', '2');
-        }
+        chatMessage.style.height = 'auto';
+        const height = chatMessage.scrollHeight;
+        if (!height) return; // hidden chat: measured once shown
+        chatMessage.style.height = `${height}px`;
+        // The emoji, GIF and translation pickers open above the input
+        this.getId('chatRoom')?.style.setProperty('--chat-input-height', `${chatMessage.offsetHeight}px`);
     }
 
     collectMessages(message) {
@@ -11359,7 +11735,7 @@ class RoomClient {
 
     // Off for everyone from the server config, or for the guests from the moderator rules
     canSaveChat() {
-        return !!BUTTONS.chat.chatSaveButton && (isPresenter || !this._moderator.chat_cant_save);
+        return !!BUTTONS.chat.chatSaveButton && !this.isRuleActive('chat_cant_save');
     }
 
     updateChatSaveButton() {
@@ -12376,7 +12752,7 @@ class RoomClient {
                     break;
                 }
                 this.isEditorLocked = false;
-                quill.enable(true);
+                this.updateEditorAccess();
                 this.userLog('info', `${icons.editor} ${peer_name} unlocked the editor`, 'top-end', 6000);
                 break;
             default:
@@ -12385,7 +12761,14 @@ class RoomClient {
     }
 
     editorIsLocked() {
-        return this.isEditorLocked;
+        return this.isEditorLocked || this.isGuestFeatureOff('editor');
+    }
+
+    // Private notes stay editable: they are not shared
+    updateEditorAccess() {
+        if (!quill) return;
+        const isReadOnly = this.isGuestFeatureOff('editor') || (this.isEditorLocked && !isPresenter);
+        quill.enable(this.isEditorPrivate || !isReadOnly);
     }
 
     // ####################################################
@@ -12469,11 +12852,7 @@ class RoomClient {
         quill.history.clear(); // or undo would send the private note to everyone
         this.updateEditorSaveTools();
         // Re-apply presenter lock state if any
-        if (!isPresenter && this.isEditorLocked) {
-            quill.enable(false);
-        } else {
-            quill.enable(true);
-        }
+        this.updateEditorAccess();
         show(editorCollabBtn);
         hide(editorPrivateBtn);
         editorRoom.classList.remove('editor-private-mode');
@@ -12494,7 +12873,7 @@ class RoomClient {
     // Moderator "editor_cant_save": only presenters can save or copy the shared text.
     // Private notes belong to who writes them, so they are never blocked
     isEditorSaveBlocked() {
-        return !!this._moderator.editor_cant_save && !isPresenter && !this.isEditorPrivate;
+        return !this.isEditorPrivate && this.isRuleActive('editor_cant_save');
     }
 
     warnEditorSaveBlocked() {
@@ -13112,7 +13491,7 @@ class RoomClient {
     disableRecordingOptions(disabled = true) {
         recordingTypeSelect.disabled = disabled;
         switchServerRecording.disabled = disabled;
-        switchHostOnlyRecording.disabled = disabled;
+        switchHostOnlyRecording.disabled = disabled || this.isRecordingLocked();
     }
 
     getWebmFixerFn() {
@@ -13752,7 +14131,7 @@ class RoomClient {
 
     // Moderator "files_cant_share": only presenters can send files, everyone can still receive them
     isFileSharingBlocked() {
-        return !!this._moderator.files_cant_share && !isPresenter;
+        return this.isRuleActive('files_cant_share');
     }
 
     warnFileSharingBlocked() {
@@ -14108,7 +14487,7 @@ class RoomClient {
     }
 
     shareVideo(peer_id = 'all', peer_name = 'all') {
-        if (this._moderator.media_cant_sharing) {
+        if (this.isGuestFeatureOff('media')) {
             return userLog('warning', 'The moderator does not allow you to share any media', 'top-end', 6000);
         }
 
@@ -14250,7 +14629,7 @@ class RoomClient {
     }
 
     shareVideoFromSettings() {
-        if (this._moderator.media_cant_sharing) {
+        if (this.isGuestFeatureOff('media')) {
             return userLog('warning', 'The moderator does not allow you to share any media', 'top-end', 6000);
         }
         const mediaUrl = shareMediaUrlInput.value.trim();
@@ -14482,7 +14861,7 @@ class RoomClient {
         exitVideoBtn.addEventListener('click', (e) => {
             e.preventDefault();
             if (this.isShareMediaViewer()) return;
-            if (this._moderator.media_cant_sharing) {
+            if (this.isGuestFeatureOff('media')) {
                 return userLog('warning', 'The moderator does not allow you close this media', 'top-end', 6000);
             }
             if (!this.canControlShareMedia()) return this.warnShareMediaLocked();
@@ -14734,11 +15113,11 @@ class RoomClient {
             userLog('warning', 'Sharing a file from your device is not supported by this browser', 'top-end', 6000);
             return false;
         }
-        if (this._moderator.media_cant_sharing) {
+        if (this.isGuestFeatureOff('media')) {
             userLog('warning', 'The moderator does not allow you to share any media', 'top-end', 6000);
             return false;
         }
-        if (this._moderator.screen_cant_share) {
+        if (this.isGuestFeatureOff('screen')) {
             userLog('warning', 'The moderator does not allow you to share the screen', 'top-end', 6000);
             return false;
         }
@@ -15163,6 +15542,9 @@ class RoomClient {
     roomMessage(action, active = false) {
         const status = active ? 'ON' : 'OFF';
         const notifySwitch = (message) => this.userLog(active ? 'success' : 'info', message, 'top-end', 1800);
+        // These rules are blocks, shown as what the guests can use: same wording as their switch
+        const guestStatus = active ? 'OFF' : 'ON';
+        const notifyGuests = (message) => this.userLog(active ? 'info' : 'success', message, 'top-end', 1800);
         this.sound('switch');
         switch (action) {
             case 'toggleVideoMirror':
@@ -15219,7 +15601,7 @@ class RoomClient {
                 notifySwitch(`${icons.moderator} Moderator: everyone can't unhide themselves ${status}`);
                 break;
             case 'screen_cant_share':
-                notifySwitch(`${icons.moderator} Moderator: everyone can't share the screen ${status}`);
+                notifyGuests(`${icons.moderator} Guests: screen sharing ${guestStatus}`);
                 break;
             case 'screen_annotations_cant_draw':
                 notifySwitch(`${icons.moderator} Moderator: only presenters can draw screen annotations ${status}`);
@@ -15234,7 +15616,7 @@ class RoomClient {
                 notifySwitch(`${icons.moderator} Moderator: only presenters can save the chat ${status}`);
                 break;
             case 'files_cant_share':
-                notifySwitch(`${icons.moderator} Moderator: only presenters can share files ${status}`);
+                notifyGuests(`${icons.moderator} Guests: file sharing ${guestStatus}`);
                 break;
             case 'editor_cant_save':
                 notifySwitch(`${icons.moderator} Moderator: only presenters can save or copy the editor ${status}`);
@@ -15243,7 +15625,7 @@ class RoomClient {
                 notifySwitch(`${icons.moderator} Moderator: only presenters can save the whiteboard ${status}`);
                 break;
             case 'media_cant_sharing':
-                notifySwitch(`${icons.moderator} Moderator: everyone can't share media ${status}`);
+                notifyGuests(`${icons.moderator} Guests: media sharing ${guestStatus}`);
                 break;
             case 'media_cant_control':
                 notifySwitch(
@@ -15252,6 +15634,30 @@ class RoomClient {
                 break;
             case 'polls_cant_create':
                 notifySwitch(`${icons.moderator} Moderator: only presenter can create/edit/delete polls ${status}`);
+                break;
+            case 'chat_cant_use':
+                notifyGuests(`${icons.moderator} Guests: chat ${guestStatus}`);
+                break;
+            case 'polls_cant_use':
+                notifyGuests(`${icons.moderator} Guests: polls and quizzes ${guestStatus}`);
+                break;
+            case 'whiteboard_cant_use':
+                notifyGuests(`${icons.moderator} Guests: whiteboard ${guestStatus}`);
+                break;
+            case 'editor_cant_use':
+                notifyGuests(`${icons.moderator} Guests: editor ${guestStatus}`);
+                break;
+            case 'snapshot_cant_take':
+                notifyGuests(`${icons.moderator} Guests: snapshots ${guestStatus}`);
+                break;
+            case 'reactions_cant_send':
+                notifyGuests(`${icons.moderator} Guests: reactions ${guestStatus}`);
+                break;
+            case 'hand_cant_raise':
+                notifyGuests(`${icons.moderator} Guests: raise hand ${guestStatus}`);
+                break;
+            case 'transcription_cant_use':
+                notifyGuests(`${icons.moderator} Guests: transcription ${guestStatus}`);
                 break;
             case 'disconnect_all_on_leave':
                 notifySwitch(`${icons.moderator} Moderator: disconnect all on leave room ${status}`);
@@ -15273,6 +15679,14 @@ class RoomClient {
             default:
                 break;
         }
+    }
+
+    // Changed by another presenter
+    syncHostOnlyRecording(status) {
+        if (!isPresenter) return;
+        hostOnlyRecording = status;
+        switchHostOnlyRecording.checked = status;
+        refreshGuestPreset();
     }
 
     async roomPassword(data) {
@@ -16416,6 +16830,8 @@ class RoomClient {
             this.updateFileSharingTools();
             this.updateEditorSaveTools();
             this.updateWhiteboardSaveButton();
+            if (this._moderator.audio_cant_unmute || this._moderator.video_cant_unhide) this.updateDeviceTabs();
+            this.updateGuestPermissions();
             this.updateBroadcastGuestTools();
             // Existing remote tiles were built with the previous role's flags; add/remove the
             // presenter-only moderation items so their menus reflect the new role.
@@ -16872,6 +17288,7 @@ class RoomClient {
     }
 
     handleCmd(cmd) {
+        if (['transcript', 'transcriptionAll'].includes(cmd.type) && this.isGuestFeatureOff('transcription')) return;
         switch (cmd.type) {
             case 'privacy':
                 this.setVideoPrivacyStatus(cmd.peer_id, cmd.active);
@@ -17808,6 +18225,7 @@ class RoomClient {
     showPeerAboutAndMessages(peer_id, peer_name, peer_avatar = false, event = null) {
         // Early moderator guards: refuse to switch (and to mutate any state) when the
         // requested chat is currently blocked by the moderator.
+        if (this.isGuestFeatureOff('chat')) return event && this.isGuestFeatureBlocked('chat');
         if (this.isAIChatDisabled(peer_id)) return this.warnAIChatDenied(peer_id);
         if (peer_id === 'all' && this._moderator.chat_cant_publicly) {
             return userLog('warning', 'The moderator does not allow you to chat publicly', 'top-end', 6000);
@@ -17852,6 +18270,7 @@ class RoomClient {
         // Clear unread count badge for selected peer
         this.unreadMessageCounts[peer_id] = 0;
         this.updateUnreadCountBadge(peer_id);
+        this.chatOnVideo.clear(peer_id);
 
         participant?.classList.add('active'); // may have left: the messages can still be read
 
@@ -17963,7 +18382,7 @@ class RoomClient {
 
     // Moderator "whiteboard_cant_save": only presenters can save the whiteboard
     isWhiteboardSaveBlocked() {
-        return !!this._moderator.whiteboard_cant_save && !isPresenter;
+        return this.isRuleActive('whiteboard_cant_save');
     }
 
     warnWhiteboardSaveBlocked() {
@@ -17985,25 +18404,148 @@ class RoomClient {
                 if (typeof VideoDrawingOverlay !== 'undefined') VideoDrawingOverlay.refreshPermissions();
             }
             // Kept for when this presenter goes back to guest
-            if (
-                ['chat_cant_save', 'files_cant_share', 'editor_cant_save', 'whiteboard_cant_save'].includes(data.type)
-            ) {
-                this._moderator[data.type] = data.status;
-            }
+            if (this.getGuestRules().includes(data.type)) this._moderator[data.type] = data.status;
             const moderator = this.getModeratorData(data);
             this.socket.emit('updateRoomModerator', moderator);
         }
     }
 
-    updateRoomModeratorALL(data) {
+    // With isInitial the rules saved by a presenter that joins: the server ignores them, and answers with
+    // the ones of the room, once another presenter chose them
+    updateRoomModeratorALL(data, isInitial = false) {
         if (!isRulesActive || isPresenter) {
-            this._moderator.chat_cant_save = data.chat_cant_save;
-            this._moderator.files_cant_share = data.files_cant_share;
-            this._moderator.editor_cant_save = data.editor_cant_save;
-            this._moderator.whiteboard_cant_save = data.whiteboard_cant_save;
+            this.getGuestRules().forEach((rule) => (this._moderator[rule] = data[rule]));
             const moderator = this.getModeratorData(data);
-            this.socket.emit('updateRoomModeratorALL', moderator);
+            this.socket.emit('updateRoomModeratorALL', { ...moderator, initial: isInitial });
         }
+    }
+
+    // Rules that limit only the guests
+    getGuestRules() {
+        return [
+            'chat_cant_save',
+            'files_cant_share',
+            'editor_cant_save',
+            'whiteboard_cant_save',
+            ...Object.values(guestFeatureRules),
+        ];
+    }
+
+    // ####################################################
+    // GUEST PERMISSIONS
+    // ####################################################
+
+    // Limited for me: by the moderator as a guest, or by the server owner for everyone
+    isRuleActive(rule) {
+        const policy = this.featurePolicy?.rules[rule];
+        if (policy === 'off') return true;
+        if (isPresenter) return false;
+        return policy ? policy === 'presenters' : !!this._moderator[rule];
+    }
+
+    isRuleLocked(rule) {
+        return Object.hasOwn(this.featurePolicy.rules, rule);
+    }
+
+    isRecordingLocked() {
+        return this.featurePolicy.recording !== 'host';
+    }
+
+    isGuestFeatureOff(feature) {
+        return this.isRuleActive(guestFeatureRules[feature]);
+    }
+
+    // The buttons are hidden: this is for voice commands, shortcuts and anything else that still gets here
+    isGuestFeatureBlocked(feature) {
+        if (!this.isGuestFeatureOff(feature)) return false;
+        this.isRuleLocked(guestFeatureRules[feature])
+            ? this.userLog('warning', 'Your administrator turned this feature off', 'top-end', 6000)
+            : this.userLog('warning', 'The moderator turned this feature off for guests', 'top-end', 6000);
+        return true;
+    }
+
+    isChatForPresenters() {
+        const policy = this.featurePolicy?.rules.chat_cant_use;
+        return policy ? policy !== 'on' : !!this._moderator.chat_cant_use;
+    }
+
+    isChatAvailable() {
+        return !!BUTTONS.main.chatButton && !this.isGuestFeatureOff('chat');
+    }
+
+    // Classes on the body cover also the buttons shown, or created, later
+    updateGuestPermissions() {
+        const { classList } = document.body;
+        for (const feature of Object.keys(guestFeatureRules)) {
+            const isOff = this.isGuestFeatureOff(feature);
+            const className = `guest-no-${feature}`;
+            if (classList.contains(className) === isOff) continue;
+            classList.toggle(className, isOff);
+            this.handleGuestFeature(feature, isOff);
+        }
+    }
+
+    // A feature went off, or back on, for me: end what is in use
+    handleGuestFeature(feature, isOff) {
+        switch (feature) {
+            case 'screen':
+                if (isOff && this.producerLabel.has(mediaType.screen)) this.closeProducer(mediaType.screen);
+                break;
+            case 'chat':
+                this.dropWaitingSidePanel('chat');
+                if (isOff) this.stopChatTyping();
+                if (isOff && this.isChatOpen) this.toggleChat(true);
+                // Hidden while only the participants list was available
+                if (!isOff && BUTTONS.main.chatButton) {
+                    elemDisplay('chat', true, 'flex');
+                    if (this.isChatOpen) this.applyParticipantsListLayout();
+                }
+                break;
+            case 'media':
+                if (isOff && this.getId('tabVideoShare')?.style.display === 'block') this.getId('tabRoomBtn')?.click();
+                break;
+            case 'polls':
+                if (!isOff) {
+                    this.socket.emit('updatePoll');
+                    this.socket.emit('quiz', { action: 'list' });
+                    break;
+                }
+                this.dropWaitingSidePanel('poll');
+                if (this.isPollOpen) this.togglePoll();
+                pollsContainer.innerHTML = '';
+                this.pollsCount = 0;
+                this.roomQuizzes?.handle({ action: 'list', quizzes: [] });
+                break;
+            case 'whiteboard':
+                updateWhiteboardAccess();
+                // Kept open, read-only, while it shows something
+                if (isOff && wbIsOpen && !wbCanvas.getObjects().length) toggleWhiteboard();
+                break;
+            case 'editor':
+                this.updateEditorAccess();
+                if (isOff && this.isEditorOpen && !this.isEditorPrivate && !quill.getText().trim()) this.toggleEditor();
+                break;
+            case 'reactions':
+                if (isOff && emojiPickerContainer.style.display === 'block') this.getId('roomEmojiCloseBtn')?.click();
+                break;
+            case 'hand':
+                if (isOff && this.peer_info.peer_hand) this.updatePeerInfo(this.peer_name, this.peer_id, 'hand', false);
+                syncGestureHandRaise();
+                break;
+            case 'transcription':
+                if (!isOff) break;
+                this.dropWaitingSidePanel('transcription');
+                if (this.transcription.isRunning()) this.transcription.stop();
+                if (!this.transcription.isHidden) this.transcription.toggle();
+                break;
+            default:
+                break;
+        }
+        if (['chat', 'media'].includes(feature) && isParticipantsListOpen) getRoomParticipants();
+    }
+
+    dropWaitingSidePanel(name) {
+        this.sidePanelsBehind = this.sidePanelsBehind.filter((panel) => panel.name !== name);
     }
 
     // ####################################################
@@ -18225,16 +18767,12 @@ class RoomClient {
                 break;
             case 'audio_cant_unmute':
                 this._moderator.audio_cant_unmute = data.status;
-                this._moderator.audio_cant_unmute ? hide(tabAudioDevicesBtn) : show(tabAudioDevicesBtn);
-                updateDevicesNavLabel();
+                this.updateDeviceTabs();
                 rc.roomMessage('audio_cant_unmute', data.status);
                 break;
             case 'video_cant_unhide':
                 this._moderator.video_cant_unhide = data.status;
-                this._moderator.video_cant_unhide ? hide(tabVideoDevicesBtn) : show(tabVideoDevicesBtn);
-                if (this._moderator.video_cant_unhide) hide(tabVirtualBackgroundBtn);
-                if (this._moderator.video_cant_unhide) hide(tabVideoEffectsBtn);
-                updateDevicesNavLabel();
+                this.updateDeviceTabs();
                 rc.roomMessage('video_cant_unhide', data.status);
                 break;
             case 'screen_cant_share':
@@ -18289,15 +18827,34 @@ class RoomClient {
                 this._moderator.polls_cant_create = data.status;
                 rc.roomMessage('polls_cant_create', data.status);
                 break;
+            case 'chat_cant_use':
+            case 'polls_cant_use':
+            case 'whiteboard_cant_use':
+            case 'editor_cant_use':
+            case 'snapshot_cant_take':
+            case 'reactions_cant_send':
+            case 'hand_cant_raise':
+            case 'transcription_cant_use':
+                this._moderator[data.type] = data.status;
+                rc.roomMessage(data.type, data.status);
+                break;
             default:
                 break;
         }
+        this.updateGuestPermissions();
         // Keep this peer's moderator panel in sync when another presenter changes a rule
         if (typeof updateModeratorSwitchUI === 'function') updateModeratorSwitchUI(data.type, data.status);
     }
 
     handleUpdateRoomModeratorALL(data) {
+        const isChanged = (rule) => !!data[rule] !== !!this._moderator[rule];
+        const isDevicesChanged = ['audio_cant_unmute', 'video_cant_unhide'].some(isChanged);
+        if (!isPresenter && Object.keys(data).some(isChanged)) {
+            this.userLog('info', 'The moderator changed what guests can use', 'top-end', 4000);
+        }
         this._moderator = data;
+        if (isDevicesChanged) this.updateDeviceTabs();
+        this.updateGuestPermissions();
         this.updateChatSaveButton();
         this.updateFileSharingTools();
         this.updateEditorSaveTools();
@@ -18723,7 +19280,13 @@ class RoomClient {
         this.emitCmd(cmd);
     }
 
+    // The server shares only the country of the participants (GEO_LOCATION_MODE=country)
+    isCountryOnly() {
+        return this.geoLocationMode === 'country';
+    }
+
     confirmPeerGeoLocation(cmd) {
+        if (this.isCountryOnly()) return this.confirmPeerCountry(cmd);
         this.sound('notify');
         Swal.fire({
             allowOutsideClick: false,
@@ -18818,7 +19381,77 @@ class RoomClient {
         rc.sendPeerGeoLocation(peer_id, 'geoLocationKO', `${rc.peer_name}: Has declined permission for geolocation`);
     }
 
+    confirmPeerCountry(cmd) {
+        const question =
+            window.i18n?.t('Would you like to share your country with {name}?', 'dialogs') ||
+            'Would you like to share your country with {name}?';
+        this.sound('notify');
+        Swal.fire({
+            allowOutsideClick: false,
+            allowEscapeKey: false,
+            background: swalBackground,
+            imageUrl: image.geolocation,
+            position: 'center',
+            title: 'Country',
+            html: renderRoomTemplate('popupShareCountryTemplate', {
+                text: { message: question.replace('{name}', () => cmd.from_peer_name) },
+            }),
+            showDenyButton: true,
+            confirmButtonText: 'Share country',
+            denyButtonText: "Don't share",
+            showClass: { popup: 'animate__animated animate__fadeInDown' },
+            hideClass: { popup: 'animate__animated animate__fadeOutUp' },
+        }).then((result) => {
+            // The server looks up the country, the browser position is never read
+            result.isConfirmed
+                ? this.sendPeerGeoLocation(cmd.from_peer_id, 'geoLocationOK', null)
+                : this.denyPeerGeoLocation(cmd.from_peer_id);
+        });
+    }
+
+    handlePeerCountry(cmd) {
+        if (!cmd.data?.country_code) {
+            const message =
+                window.i18n?.t('{name}: country not available', 'toasts') || '{name}: country not available';
+            this.sound('alert');
+            this.userLog(
+                'warning',
+                message.replace('{name}', () => cmd.from_peer_name),
+                'top-end',
+                5000
+            );
+            return;
+        }
+        this.sound('notify');
+        Swal.fire({
+            background: swalBackground,
+            imageUrl: image.geolocation,
+            position: 'center',
+            title: 'Country',
+            html: renderRoomTemplate('popupPeerCountryTemplate', {
+                text: { message: `${cmd.from_peer_name}: ${this.formatCountry(cmd.data)}` },
+            }),
+            confirmButtonText: 'OK',
+            showClass: { popup: 'animate__animated animate__fadeInDown' },
+            hideClass: { popup: 'animate__animated animate__fadeOutUp' },
+        });
+    }
+
+    // { country_code: 'ES', country_name: 'Spain' } -> '🇪🇸 Spain', named in the UI language when possible
+    formatCountry({ country_code, country_name }) {
+        const flag = String.fromCodePoint(...[...country_code].map((char) => 0x1f1a5 + char.charCodeAt(0)));
+        let name = country_name;
+        try {
+            const lang = window.i18n?.getLang?.() || navigator.language;
+            name = new Intl.DisplayNames([lang], { type: 'region' }).of(country_code);
+        } catch (error) {
+            console.warn('Country name not localized', error.message);
+        }
+        return `${flag} ${name || country_code}`;
+    }
+
     handleGeoPeerLocation(cmd) {
+        if (this.isCountryOnly()) return this.handlePeerCountry(cmd);
         const geoLocation = cmd.data;
         this.sound('notify');
         Swal.fire({

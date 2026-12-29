@@ -2,7 +2,7 @@
 
 /**
  * ==============================================
- * MiroTalk SFU v3.1.66 - Configuration File
+ * MiroTalk SFU v3.1.86 - Configuration File
  * ==============================================
  *
  * This file contains all configurable settings for the MiroTalk SFU application.
@@ -875,6 +875,7 @@ module.exports = {
             meetings: process.env.API_ALLOW_MEETINGS === 'true',
             meeting: process.env.API_ALLOW_MEETING !== 'false',
             meetingEnd: process.env.API_ALLOW_MEETING_END === 'true',
+            meetingPeers: process.env.API_ALLOW_MEETING_PEERS === 'true',
             join: process.env.API_ALLOW_JOIN !== 'false',
             token: process.env.API_ALLOW_TOKEN === 'true',
             whip: process.env.API_ALLOW_WHIP !== 'false',
@@ -1173,6 +1174,7 @@ module.exports = {
          * Core Settings:
          * -------------
          * - alert      : Enable/disable email alerts [true/false] (default: false)
+         * - waiting    : Also alert when a guest waits in the lobby or on the "Waiting for host" page, needs alert [true/false] (default: false)
          * - notify     : Enable/disable room email notifications [true/false] (default: false)
          * - host       : SMTP server address (default: 'localhost')
          * - port       : SMTP port (default: 1025 for Mailpit, 587 for most providers)
@@ -1202,6 +1204,7 @@ module.exports = {
          */
         email: {
             alert: process.env.EMAIL_ALERTS_ENABLED === 'true',
+            waiting: process.env.EMAIL_WAITING_ALERTS === 'true',
             notify: process.env.EMAIL_NOTIFICATIONS === 'true',
             host: process.env.EMAIL_HOST || 'localhost',
             port: parseInt(process.env.EMAIL_PORT) || 1025,
@@ -2172,6 +2175,18 @@ module.exports = {
         },
 
         /**
+         * Geolocation
+         * -----------
+         * What a participant shares, after consent, when a presenter asks for the location.
+         * - mode: 'precise' = exact position from the browser (default)
+         *         'country' = country only, looked up from the participant IP with the provider set in
+         *         integrations.IPLookup (which can stay disabled). A VPN or proxy can change the result.
+         */
+        geoLocation: {
+            mode: process.env.GEO_LOCATION_MODE || 'precise',
+        },
+
+        /**
          * Remote Control (RustDesk)
          * -------------------------
          * Optional, disabled by default. Browsers cannot inject OS-level mouse/keyboard input,
@@ -2255,11 +2270,34 @@ module.exports = {
      * - room.maxParticipants: Maximum number of participants allowed per room.
      * - lobby: Enable/disable lobby feature for pre-approval of participants.
      *   Adjust to limit room size and manage server load.
+     * - policy: What presenters can choose for the guests in Settings > Moderator, see app/src/FeaturePolicy.js
+     *     'host'       : presenters decide in the room (default)
+     *     'on'         : guests can always use it, locked
+     *     'presenters' : only presenters can use it, locked
+     *     'off'        : nobody can use it, presenters included
      */
     moderation: {
         room: {
             maxParticipants: parseInt(process.env.ROOM_MAX_PARTICIPANTS) || 1000, // Maximum participants per room
             lobby: process.env.ROOM_LOBBY === 'true', // Enable lobby feature
+        },
+        policy: {
+            screen: process.env.POLICY_SCREEN_SHARING,
+            chat: process.env.POLICY_CHAT,
+            files: process.env.POLICY_FILE_SHARING,
+            media: process.env.POLICY_MEDIA_SHARING,
+            polls: process.env.POLICY_POLLS,
+            whiteboard: process.env.POLICY_WHITEBOARD,
+            editor: process.env.POLICY_EDITOR,
+            snapshot: process.env.POLICY_SNAPSHOT,
+            reactions: process.env.POLICY_REACTIONS,
+            raiseHand: process.env.POLICY_RAISE_HAND,
+            transcription: process.env.POLICY_TRANSCRIPTION,
+            chatSave: process.env.POLICY_CHAT_SAVE,
+            editorSave: process.env.POLICY_EDITOR_SAVE,
+            whiteboardSave: process.env.POLICY_WHITEBOARD_SAVE,
+            recording: process.env.POLICY_RECORDING,
+            aiChat: process.env.POLICY_AI_CHAT,
         },
     },
 

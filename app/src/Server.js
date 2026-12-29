@@ -30,11 +30,9 @@ prod dependencies: {
     mediasoup-client        : https://www.npmjs.com/package/mediasoup-client
     nodemailer              : https://www.npmjs.com/package/nodemailer
     openai                  : https://www.npmjs.com/package/openai
-    qs                      : https://www.npmjs.com/package/qs
     sanitize-filename       : https://www.npmjs.com/package/sanitize-filename
     sdp-transform           : https://www.npmjs.com/package/sdp-transform
     socket.io               : https://www.npmjs.com/package/socket.io
-    swagger-ui-express      : https://www.npmjs.com/package/swagger-ui-express
     uuid                    : https://www.npmjs.com/package/uuid
 }
 
@@ -61,7 +59,7 @@ dev dependencies: {
  * @link    Official Live demo: https://sfu.mirotalk.com
  * @license Open source: AGPLv3 | Commercial/closed source (official channel): https://docs.mirotalk.com/sites/sfu/
  * @author  Miroslav Pejic - miroslav.pejic.85@gmail.com
- * @version 3.1.66
+ * @version 3.1.86
  *
  */
 
@@ -79,6 +77,7 @@ const httpolyglot = require('httpolyglot');
 const mediasoup = require('mediasoup');
 const mediasoupClient = require('mediasoup-client');
 const http = require('http');
+const net = require('net');
 const path = require('path');
 const axios = require('axios');
 const ngrok = require('@ngrok/ngrok');
@@ -107,6 +106,9 @@ const {
     createUsageLimiter: createAIUsageLimiter,
     prepareConversation: prepareAIConversation,
 } = require('./AiAccess');
+const { FeaturePolicy } = require('./FeaturePolicy');
+const { resolveGeoLocationMode, getCountry, GeoLocationRequests } = require('./GeoLocation');
+const { parseGuestPermissions } = require('./GuestPermissions');
 const { assignFallbackPresenter, isConfiguredPresenter, isOidcConfiguredPresenter } = require('./PresenterManager');
 const { BreakoutAccess, getBreakoutMainRoomId } = require('./BreakoutAccess');
 const ServerApi = require('./ServerApi');
@@ -115,6 +117,7 @@ const { getForcedExitTargets, scheduleForcedDisconnect } = require('./ForcedExit
 const { getJwtKeys } = require('./JwtSecret');
 const Logger = require('./Logger');
 const Validator = require('./Validator');
+const PeerSession = require('./PeerSession');
 const RoomPassword = require('./RoomPassword');
 const RoomQuizzes = require('./RoomQuizzes');
 const RoomPolls = require('./RoomPolls');
@@ -137,7 +140,6 @@ function cancelQuizBroadcast(quizId) {
     quizBroadcastTimers.delete(quizId);
 }
 const yaml = require('js-yaml');
-const swaggerUi = require('swagger-ui-express');
 const swaggerDocument = yaml.load(fs.readFileSync(path.join(__dirname, '/../api/swagger.yaml'), 'utf8'));
 const Sentry = require('@sentry/node');
 const Discord = require('./Discord');
@@ -179,6 +181,7 @@ const {
     checkCreateRoomLimit,
     createRoomLimiterMinutes,
     whipLimiter,
+    waitingAlertLimiter,
     rtcStatsViewerLimiter,
 } = createRateLimiters({ getRequesterKey });
 
@@ -227,7 +230,6 @@ const { SCHEDULE_MEETING_LIMITS } = nodemailer;
 const { resolveAudioExtension, decodeAudioPayload, filterTranscript } = require('./lib/whisper');
 
 // Slack API
-const qS = require('qs');
 const slackEnabled = config?.integrations?.slack?.enabled || false;
 const slackSigningSecret = config?.integrations?.slack?.signingSecret || '';
 
@@ -561,7 +563,19 @@ if (config?.integrations?.chatGPT?.enabled) {
 
 // Usage limits of the AI assistants, shared by ChatGPT and DeepSeek
 const aiLimits = resolveAILimits(config?.integrations?.aiLimits);
+
+// What the server owner locks for every room (POLICY_*)
+const featurePolicy = new FeaturePolicy(config?.moderation?.policy);
+for (const { env, value } of featurePolicy.invalid) {
+    log.warn(`WARNING: unknown value for ${env}, only presenters can use this feature`, {
+        value,
+        allowed: 'host | on | presenters | off',
+    });
+}
 const aiUsageLimiter = createAIUsageLimiter(aiLimits);
+
+const geoLocationMode = resolveGeoLocationMode(config?.features?.geoLocation?.mode);
+const geoLocationRequests = new GeoLocationRequests();
 
 // GIF search (KLIPY)
 const GIF_CONTENT_FILTERS = ['off', 'low', 'medium', 'high'];
@@ -625,6 +639,7 @@ const OIDC = config?.security?.oidc || { enabled: false };
 
 // directory
 const dir = {
+    apiDocs: path.join(__dirname, '../api/docs'),
     public: path.join(__dirname, '../../public'),
     rec: path.join(__dirname, config?.media?.recording?.dir || 'rec'),
     rtmp: path.join(__dirname, config?.media?.rtmp?.dir || 'rtmp'),
@@ -898,9 +913,20 @@ function startServer() {
     const whipCors = whipServer.getCorsMiddleware(corsOptions);
     app.use((req, res, next) => (whipServer.isWhipPath(req.path) ? whipCors : appCors)(req, res, next));
     app.use(express.json({ limit: '50mb' })); // Handles JSON payloads
-    app.use(express.urlencoded({ extended: true, limit: '50mb' })); // Handles URL-encoded payloads
+    app.use(
+        express.urlencoded({
+            extended: true,
+            limit: '50mb',
+            // Keep the exact bytes received, needed to verify the Slack request signature
+            verify: (req, res, buf) => {
+                if (req.path.toLowerCase().startsWith('/slack')) req.rawBody = buf;
+            },
+        })
+    ); // Handles URL-encoded payloads
     app.use(express.raw({ type: 'video/webm', limit: '50mb' })); // Handles raw binary data
-    app.use(restApi.basePath + '/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument)); // api docs
+    // API docs (Scalar), generated from app/api/swagger.yaml
+    app.get(restApi.basePath + '/docs/openapi.json', (req, res) => res.json(swaggerDocument));
+    app.use(restApi.basePath + '/docs', express.static(dir.apiDocs));
 
     // Logs requests
     /*
@@ -1113,9 +1139,10 @@ function startServer() {
     // Favicon
     app.get('/favicon.ico', (req, res) => res.status(204).end());
 
-    // UI buttons configuration
+    // UI buttons configuration, without what the server owner turned off for everyone
+    const uiButtons = featurePolicy.applyToButtons(config?.ui?.buttons);
     app.get('/config', (req, res) => {
-        res.status(200).json({ message: config?.ui?.buttons || false, conference: config?.media?.conference || null });
+        res.status(200).json({ message: uiButtons, conference: config?.media?.conference || null });
     });
 
     // Brand configuration
@@ -1182,6 +1209,24 @@ function startServer() {
         } else {
             res.status(400).json({ message: 'Unauthorized' });
         }
+    });
+
+    // A guest is still on the "Waiting for host" page: let the host know by email
+    app.post('/waitingAlert', waitingAlertLimiter, async (req, res) => {
+        const { roomId } = checkXSS(req.body) || {};
+
+        if (!(hostCfg.protected || hostCfg.user_auth || OIDC.enabled)) {
+            return res.status(400).json({ message: 'Unauthorized' });
+        }
+        if (!Validator.isValidRoomName(roomId) || roomId.length > 256) {
+            return res.status(400).json({ message: 'Invalid room' });
+        }
+
+        const roomActive = roomList.has(roomId) || (await scaling.isRoomActive(roomId));
+        if (!roomActive) nodemailer.sendWaitingAlert({ room_id: roomId });
+
+        // Same answer whether the email was sent or not: the page is public
+        res.status(200).json({ message: true });
     });
 
     // Check if Widget room active (exists)
@@ -1816,7 +1861,9 @@ function startServer() {
     }
 
     function startRoomServerRecording(room, startedBy) {
-        if (!serverSideRecordingEnabled || !room?.isServerRecordingEnabled()) return null;
+        if (!serverSideRecordingEnabled || featurePolicy.isRecordingOff() || !room?.isServerRecordingEnabled()) {
+            return null;
+        }
         if (room.isServerRecordingActive()) return room.getServerRecordingState();
         if (!fs.existsSync(dir.rec)) fs.mkdirSync(dir.rec, { recursive: true });
 
@@ -2297,6 +2344,14 @@ function startServer() {
     // REST API
     // ####################################################
 
+    // Room requests of the REST API, also served to the other cluster nodes
+    const roomHandlers = {
+        getMeeting: ({ room }) => new ServerApi().getMeeting(roomList, room),
+        removePeer: ({ room, peerId, message }) =>
+            new ServerApi().removePeer(roomList, room, peerId, message, { io, whipServer, log }),
+        peerAction: ({ room, peerId, action }) => new ServerApi().peerAction(roomList, room, peerId, action),
+    };
+
     app.get(restApi.basePath + '/stats', async (req, res) => {
         try {
             // Check if endpoint allowed
@@ -2428,6 +2483,8 @@ function startServer() {
             });
             return res.status(403).json({ error: 'Unauthorized!' });
         }
+        const { error } = api.checkPermissions(req.body?.token);
+        if (error) return res.status(400).json({ error });
         // setup Join URL
         const joinURL = api.getJoinURL(req.body);
         res.json({ join: joinURL });
@@ -2457,6 +2514,8 @@ function startServer() {
             });
             return res.status(403).json({ error: 'Unauthorized!' });
         }
+        const { error } = api.checkPermissions(req.body);
+        if (error) return res.status(400).json({ error });
         // Get Token
         const token = api.getToken(req.body);
         res.json({ token: token });
@@ -2551,6 +2610,70 @@ function startServer() {
         }
     });
 
+    // request meeting details endpoint
+    app.get(restApi.basePath + '/meeting/:room', (req, res) =>
+        handleRoomRequest(req, res, {
+            allowed: 'meetings',
+            type: 'getMeeting',
+            payload: { room: req.params.room },
+        })
+    );
+
+    // request remove participant endpoint
+    app.delete(restApi.basePath + '/meeting/:room/peer/:peerId', (req, res) =>
+        handleRoomRequest(req, res, {
+            allowed: 'meetingPeers',
+            type: 'removePeer',
+            payload: { room: req.params.room, peerId: req.params.peerId, message: req.body?.message },
+            requireOwnSecret: true,
+        })
+    );
+
+    // request participant action endpoint
+    app.post(restApi.basePath + '/meeting/:room/peer/:peerId/action', (req, res) =>
+        handleRoomRequest(req, res, {
+            allowed: 'meetingPeers',
+            type: 'peerAction',
+            payload: { room: req.params.room, peerId: req.params.peerId, action: req.body?.action },
+            requireOwnSecret: true,
+        })
+    );
+
+    async function handleRoomRequest(req, res, { allowed, type, payload, requireOwnSecret = false }) {
+        try {
+            if (restApi.allowed && !restApi.allowed[allowed]) {
+                return res.status(403).json({
+                    success: false,
+                    error: 'This endpoint has been disabled. Please contact the administrator for further information.',
+                });
+            }
+            const { host, authorization } = req.headers;
+            const api = new ServerApi(host, authorization);
+            if (!api.isAuthorized()) {
+                log.debug(`MiroTalk ${type} - Unauthorized`, { header: req.headers, body: req.body });
+                return res.status(403).json({ error: 'Unauthorized!' });
+            }
+            if (requireOwnSecret && api.usesDefaultSecret()) {
+                return res.status(403).json({
+                    success: false,
+                    error: 'Set your own API_KEY_SECRET to use this endpoint.',
+                });
+            }
+            let result = roomHandlers[type](payload);
+            // Cluster: the meeting may be hosted by another node
+            if (!roomList.has(payload.room)) {
+                const remote = await scaling.requestRoomOwner(payload.room, type, payload);
+                if (remote?.result) result = remote.result;
+            }
+            const { status = 200, ...body } = result;
+            res.status(status).json(body);
+            log.debug(`MiroTalk ${type} - Authorized`, { header: req.headers, payload, result: body });
+        } catch (error) {
+            log.error(`MiroTalk ${type} failed`, error);
+            res.status(500).json({ success: false, error: 'Request failed.' });
+        }
+    }
+
     // ####################################################
     // SLACK API
     // ####################################################
@@ -2569,15 +2692,21 @@ function startServer() {
         if (!slackSigningSecret) return res.end('`Slack Signing Secret is empty!`');
 
         const slackSignature = req.headers['x-slack-signature'];
-        const requestBody = qS.stringify(req.body, { format: 'RFC1738' });
         const timeStamp = req.headers['x-slack-request-timestamp'];
         const time = Math.floor(new Date().getTime() / 1000);
 
         if (Math.abs(time - timeStamp) > 300) return res.end('`Wrong timestamp` - Ignore this request.');
 
-        const sigBaseString = 'v0:' + timeStamp + ':' + requestBody;
+        // Slack always sends URL-encoded bodies, anything else has no raw body to verify
+        if (!req.rawBody) return res.end('`Wrong signature` - Verification failed!');
+
         const mySignature =
-            'v0=' + nodeCrypto.createHmac('sha256', slackSigningSecret).update(sigBaseString).digest('hex');
+            'v0=' +
+            nodeCrypto
+                .createHmac('sha256', slackSigningSecret)
+                .update('v0:' + timeStamp + ':')
+                .update(req.rawBody)
+                .digest('hex');
 
         if (slackSignature && safeCompareSecret(slackSignature, mySignature)) {
             const host = req.headers.host;
@@ -2758,6 +2887,7 @@ function startServer() {
                     maxParticipants: config?.moderation?.room?.maxParticipants || 1000,
                     lobby: config?.moderation?.room?.lobby || false,
                 },
+                policy: featurePolicy.values,
             },
 
             // Version Information
@@ -2869,6 +2999,7 @@ function startServer() {
             describeRoom: scalingAdapter.describeRoom,
             getPlacementRoomId: scalingAdapter.getPlacementRoomId,
             rpcHandlers: {
+                ...roomHandlers,
                 getMeetings: () => new ServerApi().getMeetings(roomList),
                 endMeeting: ({ room, redirect, message }) =>
                     new ServerApi().endMeeting(roomList, room, redirect, message),
@@ -2953,9 +3084,11 @@ function startServer() {
     // SOCKET IO
     // ####################################################
 
+    io.use(PeerSession.createMiddleware(io));
+
     const PRE_JOIN_EVENTS = new Set(['createRoom', 'checkPeerName', 'join', 'clientError', 'error']);
-    // Peers waiting in the lobby are not admitted yet: they may only leave
-    const LOBBY_ALLOWED_EVENTS = new Set(['exitRoom']);
+    // Peers waiting in the lobby are not admitted yet: they may only leave (or reconnect)
+    const LOBBY_ALLOWED_EVENTS = new Set(['exitRoom', 'resumeSession']);
     const PEER_NAME_CHECK_LIMIT = 20;
     const PEER_NAME_CHECK_WINDOW_MS = 60 * 1000;
 
@@ -3090,6 +3223,7 @@ function startServer() {
                 roomList.set(socket.room_id, room);
                 applyBreakoutRoomName(room);
                 inheritAIAccess(room);
+                inheritModerator(room);
                 log.debug('Created room', { room_id: socket.room_id });
                 callback({ room_id: socket.room_id });
             } catch (error) {
@@ -3133,8 +3267,9 @@ function startServer() {
                 if (typeof peer_uuid === 'string' && room.isBanned(peer_uuid)) return cb({ inUse: false });
 
                 const name = checkXSS(peer_name);
+                const previousPageId = PeerSession.findHeld(room_id, name, peer_uuid);
                 const inUse = [...room.getPeers().values()].some(
-                    (peer) => peer.id !== socket.id && peer.peer_name === name
+                    (peer) => peer.id !== socket.id && peer.id !== previousPageId && peer.peer_name === name
                 );
                 cb({ inUse });
             } catch (error) {
@@ -3208,6 +3343,7 @@ function startServer() {
             let is_presenter = peer_presenter;
             let authenticatedUsername = null;
             let authenticatedHostUser = null;
+            let guestPermissions = null;
 
             // User Auth required or detect token, we check if peer valid
             if (hostCfg.user_auth || peer_token) {
@@ -3221,7 +3357,7 @@ function startServer() {
                             return cb('unauthorized');
                         }
 
-                        const { username, password, presenter } = checkXSS(decodeToken(peer_token));
+                        const { username, password, presenter, permissions } = checkXSS(decodeToken(peer_token));
 
                         const isPeerValid = await isAuthPeer(username, password);
 
@@ -3233,6 +3369,7 @@ function startServer() {
 
                         authenticatedUsername = username;
                         authenticatedHostUser = getAuthPeer(username, password);
+                        if (permissions) guestPermissions = parseGuestPermissions(permissions);
 
                         const tokenPresenter = presenter === '1' || presenter === 'true';
 
@@ -3296,8 +3433,19 @@ function startServer() {
                 return cb('isBanned');
             }
 
+            // The previous page of this person lost the connection and was opened again
+            const previousPageId = PeerSession.findHeld(room.id, peer_name, peer_uuid);
+            const isAlone = ![...room.getPeers().values()].some(
+                (peer) => peer.id !== previousPageId && !peer.isMediaOnly
+            );
+            if (previousPageId) {
+                // Alone in the room: it is removed after joining, a room left empty is closed
+                if (isAlone) delete presenters[socket.room_id]?.[previousPageId];
+                else PeerSession.endHold(previousPageId);
+            }
+
             const usernameExists = [...room.getPeers().values()].some(
-                (peer) => peer.id !== socket.id && peer.peer_name === peer_name
+                (peer) => peer.id !== socket.id && peer.id !== previousPageId && peer.peer_name === peer_name
             );
             if (usernameExists) return cb('isNameInUse');
 
@@ -3359,6 +3507,7 @@ function startServer() {
             const newPeer = new Peer(socket.id, data);
             newPeer.authUser = authenticatedUsername;
             room.addPeer(newPeer);
+            if (socket.hasSession) room.enableResume(socket.id);
             room.aiAccess.setIdentity(socket.id, createAIIdentity({ username: authenticatedUsername, oidcUser }));
 
             const activeRooms = getActiveRooms();
@@ -3389,6 +3538,8 @@ function startServer() {
                 presenters[socket.room_id][socket.id] = presenter;
             }
 
+            if (previousPageId) PeerSession.endHold(previousPageId);
+
             log.debug('[Join] - Connected presenters grp by roomId', presenters);
 
             const peer = room.getPeer(socket.id);
@@ -3413,6 +3564,20 @@ function startServer() {
                 room.broadCast(socket.id, 'roomTimeLimit', { action: 'start', ...room.getTimeLimit() });
             }
 
+            // Signed by the API: applied also when a guest arrives first, before anyone can use what is off
+            if (guestPermissions?.rules && !isBreakoutRoom && room.applyGuestPermissions(guestPermissions)) {
+                log.debug('[Join] - Guest permissions from the token', { room_id: room.id, ...guestPermissions });
+            }
+
+            // Email body payload
+            const emailPayload = {
+                room_id: room.id,
+                peer_name: peer_name,
+                domain: socket.handshake.headers.host.split(':')[0],
+                os: os_name ? `${os_name} ${os_version}` : '',
+                browser: browser_name ? `${browser_name} ${browser_version}` : '',
+            };
+
             if ((room.isLobbyEnabled() || room.isGlobalLobbyEnabled()) && !isPresenter) {
                 log.debug(
                     'The user is currently waiting to join the room because the lobby is enabled, and they are not a presenter'
@@ -3424,17 +3589,9 @@ function startServer() {
                     peer_avatar: peer.peer_avatar || false,
                     lobby_status: 'waiting',
                 });
+                nodemailer.sendWaitingAlert(emailPayload, room.getRoomNotifications());
                 return cb('isLobby');
             }
-
-            // Email body payload
-            const emailPayload = {
-                room_id: room.id,
-                peer_name: peer_name,
-                domain: socket.handshake.headers.host.split(':')[0],
-                os: os_name ? `${os_name} ${os_version}` : '',
-                browser: browser_name ? `${browser_name} ${browser_version}` : '',
-            };
 
             const firstJoin = room.getPeersCount() === 1;
             const guestJoin = room.getPeersCount() === 2;
@@ -4112,6 +4269,8 @@ function startServer() {
 
             if (!room || !peer) return;
 
+            const canUse = (rule) => !room._moderator?.[rule] || room.isAllowedBy(rule, socket.id);
+
             switch (data.type) {
                 case 'privacy':
                     peer.updatePeerInfo({ type: data.type, status: data.active });
@@ -4155,7 +4314,14 @@ function startServer() {
                     }
                     break;
                 }
+                case 'roomEmoji':
+                    if (!canUse('reactions_cant_send')) return;
+                    break;
+                case 'transcriptionAll':
+                    if (!canUse('transcription_cant_use')) return;
+                    break;
                 case 'transcript':
+                    if (!canUse('transcription_cant_use')) return;
                     // Bind the author to the sending connection: never trust client supplied identity
                     data.peer_name = peer.peer_name;
                     data.peer_avatar = peer.peer_avatar || false;
@@ -4163,6 +4329,7 @@ function startServer() {
                     break;
                 case 'roomGif':
                     // GIF reaction overlaid on the sender tile: only KLIPY-enabled rooms, https media, real sender
+                    if (!canUse('reactions_cant_send')) return;
                     if (!gifSearchClientConfig || !Validator.isValidRoomGifUrl(data.gif)) return;
                     data.peer_id = socket.id;
                     data.peer_name = peer.peer_name;
@@ -4176,13 +4343,31 @@ function startServer() {
                     data.from_peer_name = peer.peer_name;
                     data.broadcast = false;
                     if (data.peer_id === socket.id) return;
+                    if (data.type === 'geoLocation' && !isRoomPresenter(socket.room_id, socket.id)) return;
+                    if (geoLocationMode === 'country') {
+                        if (data.type === 'geoLocation') {
+                            if (!room.getPeer(data.peer_id)) return;
+                            geoLocationRequests.add(socket.room_id, socket.id, data.peer_id);
+                            break;
+                        }
+                        const isRequested = geoLocationRequests.take(socket.room_id, data.peer_id, socket.id);
+                        if (data.type === 'geoLocationOK') {
+                            if (!isRequested) return;
+                            // Never relay a position sent by the client: only the country, null when unknown
+                            data.data = await getPeerCountry(getIpSocket(socket));
+                        }
+                    }
                     break;
                 default:
                     break;
                 //...
             }
 
-            data.broadcast ? room.broadCast(socket.id, 'cmd', data) : room.sendTo(data.peer_id, 'cmd', data);
+            // The transcripts reach only who can read them
+            const rule = ['transcript', 'transcriptionAll'].includes(data.type) ? 'transcription_cant_use' : null;
+            data.broadcast
+                ? room.broadCast(socket.id, 'cmd', data, rule)
+                : room.sendTo(data.peer_id, 'cmd', data, rule);
 
             // A non-cooperating client can ignore the notification: enforce the removal server-side
             if (data.type === 'ejectAll') {
@@ -4274,14 +4459,16 @@ function startServer() {
                     room.broadCast(socket.id, 'roomAction', data.action);
                     break;
                 case 'hostOnlyRecordingOn':
-                    if (!isPresenter) return;
+                    if (!isPresenter || featurePolicy.isRecordingLocked()) return;
                     room.setHostOnlyRecording(true);
                     room.broadCast(socket.id, 'roomAction', data.action);
+                    syncBreakoutModerator(room);
                     break;
                 case 'hostOnlyRecordingOff':
-                    if (!isPresenter) return;
+                    if (!isPresenter || featurePolicy.isRecordingLocked()) return;
                     room.setHostOnlyRecording(false);
                     room.broadCast(socket.id, 'roomAction', data.action);
+                    syncBreakoutModerator(room);
                     break;
                 case 'isBanned':
                     if (!isPresenter) return;
@@ -4750,6 +4937,10 @@ function startServer() {
                 return;
             }
 
+            if (data.type === 'hand' && data.status && room._moderator?.hand_cant_raise) {
+                if (!room.isAllowedBy('hand_cant_raise', socket.id)) return;
+            }
+
             peer.updatePeerInfo(data);
 
             if (data.broadcast) {
@@ -4800,7 +4991,16 @@ function startServer() {
 
             const moderator = data.moderator;
 
+            if (!moderator || typeof moderator !== 'object') return;
+
+            if (room.featurePolicy?.isLocked(moderator.type)) {
+                log.debug('updateRoomModerator blocked: managed by the server owner', { rule: moderator.type });
+                return;
+            }
+
             room.updateRoomModerator(moderator);
+            room.isModeratorSet = true;
+            if (moderator.type === 'screen_cant_share') room.stopGuestScreens();
 
             switch (moderator.type) {
                 case 'video_start_privacy':
@@ -4820,11 +5020,20 @@ function startServer() {
                 case 'media_cant_sharing':
                 case 'media_cant_control':
                 case 'polls_cant_create':
+                case 'chat_cant_use':
+                case 'polls_cant_use':
+                case 'whiteboard_cant_use':
+                case 'editor_cant_use':
+                case 'snapshot_cant_take':
+                case 'reactions_cant_send':
+                case 'hand_cant_raise':
+                case 'transcription_cant_use':
                     room.broadCast(socket.id, 'updateRoomModerator', moderator);
                     break;
                 default:
                     break;
             }
+            syncBreakoutModerator(room);
         });
 
         socket.on('updateRoomModeratorALL', (dataObject) => {
@@ -4842,9 +5051,20 @@ function startServer() {
 
             const moderator = data.moderator;
 
-            room.updateRoomModeratorALL(moderator);
+            if (!moderator || typeof moderator !== 'object') return;
 
-            room.broadCast(socket.id, 'updateRoomModeratorALL', moderator);
+            // A presenter that joins sends its saved rules: they must not replace the ones already chosen in this room
+            if (data.initial === true && room.isModeratorSet) {
+                socket.emit('updateRoomModeratorALL', room._moderator);
+                return;
+            }
+
+            room.updateRoomModeratorALL(moderator);
+            room.isModeratorSet = true;
+            room.stopGuestScreens();
+
+            room.broadCast(socket.id, 'updateRoomModeratorALL', room._moderator);
+            syncBreakoutModerator(room);
         });
 
         /**
@@ -5149,6 +5369,10 @@ function startServer() {
             // With "media_cant_control", guests can't play/pause/seek, close or replace media shared by
             // someone else. The presenter is exempt because they own/toggle these settings.
             const moderator = room._moderator || {};
+            if (room.featurePolicy?.isOff('media_cant_sharing')) {
+                log.debug('shareVideoAction blocked: off on this server', { peer_name: data.peer_name });
+                return;
+            }
             const isBroadcasting = room.isBroadcasting();
             const share = room.shareMediaData || {};
             const ownsShare = share.from_peer_id === socket.id;
@@ -5193,6 +5417,9 @@ function startServer() {
                 : room.sendTo(payload.peer_id, 'shareVideoAction', payload);
         });
 
+        const isWhiteboardBlocked = (room) =>
+            !!room._moderator?.whiteboard_cant_use && !room.isAllowedBy('whiteboard_cant_use', socket.id);
+
         socket.on('wbCanvasToJson', (dataObject) => {
             if (!roomExists(socket)) return;
 
@@ -5230,7 +5457,7 @@ function startServer() {
                 peer.peer_info?.peer_name,
                 peer.peer_info?.peer_uuid
             );
-            if (!isPresenter && room.getWhiteboardLock()) {
+            if ((!isPresenter && room.getWhiteboardLock()) || isWhiteboardBlocked(room)) {
                 log.debug('wbCanvasToJson blocked: whiteboard is locked and sender is not presenter', {
                     peer_name: peer.peer_info?.peer_name,
                 });
@@ -5275,7 +5502,7 @@ function startServer() {
                 peer.peer_info?.peer_name,
                 peer.peer_info?.peer_uuid
             );
-            if (!isPresenter && room.getWhiteboardLock()) return;
+            if ((!isPresenter && room.getWhiteboardLock()) || isWhiteboardBlocked(room)) return;
 
             const data = checkXSS(dataObject);
             if (!['upsert', 'remove'].includes(data.action)) return;
@@ -5318,7 +5545,7 @@ function startServer() {
                 peer.peer_info?.peer_name,
                 peer.peer_info?.peer_uuid
             );
-            if (!isPresenter && room.getWhiteboardLock()) return;
+            if ((!isPresenter && room.getWhiteboardLock()) || isWhiteboardBlocked(room)) return;
 
             room.broadCast(socket.id, 'whiteboardPointer', {
                 peer_id: socket.id,
@@ -5359,7 +5586,7 @@ function startServer() {
                 peer.peer_info?.peer_name,
                 peer.peer_info?.peer_uuid
             );
-            if (!isPresenter) {
+            if (!isPresenter || isWhiteboardBlocked(room)) {
                 log.debug('whiteboardAction blocked: sender is not presenter', {
                     action: data.action,
                     peer_name: peer.peer_info?.peer_name,
@@ -5736,6 +5963,8 @@ function startServer() {
             const peer = room.getPeer(socket.id);
             if (!peer) return;
 
+            if (featurePolicy.isRecordingOff()) return;
+
             // If host-only recording is enabled, only the presenter may broadcast recording state
             if (room.isHostOnlyRecording()) {
                 const isPresenter = isPeerPresenter(
@@ -5794,7 +6023,9 @@ function startServer() {
         socket.on('getRecUploadToken', (dataObject, cb) => {
             const callback = typeof cb === 'function' ? cb : () => {};
 
-            if (!serverRecordingEnabled) return callback({ error: 'Recording disabled' });
+            if (!serverRecordingEnabled || featurePolicy.isRecordingOff()) {
+                return callback({ error: 'Recording disabled' });
+            }
             if (!roomExists(socket)) return callback({ error: 'Room not found' });
 
             const { room, peer } = getRoomAndPeer(socket);
@@ -5912,6 +6143,10 @@ function startServer() {
             if (aiProvider) {
                 if (getAIDenial(socket, aiProvider)) return;
             } else if (room._moderator) {
+                if (room._moderator.chat_cant_use && !room.isAllowedBy('chat_cant_use', socket.id)) {
+                    log.debug('Blocking message: the moderator left the chat to the presenters', { peer_name });
+                    return;
+                }
                 if (isPublicMessage && room._moderator.chat_cant_publicly) {
                     log.debug('Blocking public message: disabled by moderator', { peer_name });
                     return;
@@ -5926,7 +6161,8 @@ function startServer() {
             const { deliver_to } = data;
             delete data.deliver_to;
             if (isPublicMessage && deliver_to) {
-                if (room.getAdmittedPeerIds().includes(deliver_to)) room.sendTo(deliver_to, 'message', data);
+                if (room.getAdmittedPeerIds().includes(deliver_to))
+                    room.sendTo(deliver_to, 'message', data, 'chat_cant_use');
                 return;
             }
 
@@ -5936,8 +6172,8 @@ function startServer() {
             }
 
             data.to_peer_id == 'all'
-                ? room.broadCast(socket.id, 'message', data)
-                : room.sendTo(data.to_peer_id, 'message', data);
+                ? room.broadCast(socket.id, 'message', data, 'chat_cant_use')
+                : room.sendTo(data.to_peer_id, 'message', data, 'chat_cant_use');
         });
 
         socket.on('chatTyping', (dataObject) => {
@@ -5966,6 +6202,7 @@ function startServer() {
             const isPublic = to_peer_id === 'all';
 
             if (room._moderator) {
+                if (room._moderator.chat_cant_use && !room.isAllowedBy('chat_cant_use', socket.id)) return;
                 if (isPublic ? room._moderator.chat_cant_publicly : room._moderator.chat_cant_privately) return;
             }
 
@@ -5979,7 +6216,9 @@ function startServer() {
                 isTyping,
             };
 
-            isPublic ? room.broadCast(socket.id, 'chatTyping', data) : room.sendTo(to_peer_id, 'chatTyping', data);
+            isPublic
+                ? room.broadCast(socket.id, 'chatTyping', data, 'chat_cant_use')
+                : room.sendTo(to_peer_id, 'chatTyping', data, 'chat_cant_use');
         });
 
         socket.on('chatReaction', (dataObject) => {
@@ -5987,7 +6226,8 @@ function startServer() {
             const data = checkXSS(dataObject);
             if (!Validator.isValidData(data)) return;
             const { room } = getRoomAndPeer(socket);
-            room.broadCast(socket.id, 'chatReaction', data);
+            if (room._moderator?.chat_cant_use && !room.isAllowedBy('chat_cant_use', socket.id)) return;
+            room.broadCast(socket.id, 'chatReaction', data, 'chat_cant_use');
         });
 
         socket.on('deleteChatMessage', (dataObject) => {
@@ -6062,6 +6302,7 @@ function startServer() {
             const isPublic = to_peer_id === 'all';
 
             if (room._moderator) {
+                if (room._moderator.chat_cant_use && !room.isAllowedBy('chat_cant_use', socket.id)) return;
                 if (isPublic && room._moderator.chat_cant_publicly) return;
                 if (!isPublic && room._moderator.chat_cant_privately) return;
             }
@@ -6078,8 +6319,8 @@ function startServer() {
             log.debug('editChatMessage', { msg_id, peer_id: socket.id, to_peer_id: data.to_peer_id });
 
             isPublic
-                ? room.broadCast(socket.id, 'editChatMessage', data)
-                : room.sendTo(to_peer_id, 'editChatMessage', data);
+                ? room.broadCast(socket.id, 'editChatMessage', data, 'chat_cant_use')
+                : room.sendTo(to_peer_id, 'editChatMessage', data, 'chat_cant_use');
         });
 
         socket.on('getChatGPT', async ({ time, room, name, prompt, context: clientContext }, cb) => {
@@ -6258,6 +6499,11 @@ function startServer() {
             const whisper = config?.integrations?.whisper;
             if (!whisper?.enabled) {
                 return cb({ error: 'Whisper transcription is disabled. Please try again later!' });
+            }
+
+            const room = getRoom(socket);
+            if (room._moderator?.transcription_cant_use && !room.isAllowedBy('transcription_cant_use', socket.id)) {
+                return cb({ error: 'Transcription is not allowed' });
             }
 
             try {
@@ -6734,6 +6980,8 @@ function startServer() {
 
             const room = getRoom(socket);
 
+            if (room._moderator?.polls_cant_use && !room.isAllowedBy('polls_cant_use', socket.id)) return;
+
             if (!room.canAddPoll()) {
                 log.debug('createPoll blocked: max polls per room reached', { room_id: socket.room_id });
                 return;
@@ -6765,7 +7013,7 @@ function startServer() {
             const roomPolls = room.getPolls();
 
             roomPolls.push(newPoll);
-            room.sendToAll('updatePolls', room.convertPolls(roomPolls));
+            room.sendToAll('updatePolls', room.convertPolls(roomPolls), 'polls_cant_use');
             log.debug('[Poll] createPoll', { room_id: socket.room_id, polls: roomPolls.length });
         });
 
@@ -6778,6 +7026,8 @@ function startServer() {
 
             const { room, peer } = getRoomAndPeer(socket);
 
+            if (room._moderator?.polls_cant_use && !room.isAllowedBy('polls_cant_use', socket.id)) return;
+
             const { peer_name } = peer || socket.id;
 
             const roomPolls = room.getPolls();
@@ -6788,7 +7038,7 @@ function startServer() {
             // The client sends back one of the (already sanitized) stored options
             if (poll && poll.voters instanceof Map && poll.options.includes(dataObject.option)) {
                 poll.voters.set(peer_name, dataObject.option);
-                room.sendToAll('updatePolls', room.convertPolls(roomPolls));
+                room.sendToAll('updatePolls', room.convertPolls(roomPolls), 'polls_cant_use');
                 log.debug('[Poll] vote', { room_id: socket.room_id, pollIndex: dataObject.pollIndex });
             }
         });
@@ -6799,6 +7049,8 @@ function startServer() {
             if (RoomPolls.isThrottled(socket)) return;
 
             const room = getRoom(socket);
+
+            if (room._moderator?.polls_cant_use && !room.isAllowedBy('polls_cant_use', socket.id)) return;
 
             const roomPolls = room.getPolls();
 
@@ -6824,6 +7076,8 @@ function startServer() {
 
             const room = getRoom(socket);
 
+            if (room._moderator?.polls_cant_use && !room.isAllowedBy('polls_cant_use', socket.id)) return;
+
             // Enforce the moderator "only presenter can create/edit/delete polls" rule server-side.
             if (room._moderator && room._moderator.polls_cant_create) {
                 const peer = room.getPeer(socket.id);
@@ -6848,7 +7102,7 @@ function startServer() {
             if (roomPolls[index]) {
                 roomPolls[index].question = question;
                 roomPolls[index].options = options;
-                room.sendToAll('updatePolls', room.convertPolls(roomPolls));
+                room.sendToAll('updatePolls', room.convertPolls(roomPolls), 'polls_cant_use');
                 log.debug('[Poll] editPoll', { room_id: socket.room_id, index });
             }
         });
@@ -6866,6 +7120,8 @@ function startServer() {
 
             const room = getRoom(socket);
 
+            if (room._moderator?.polls_cant_use && !room.isAllowedBy('polls_cant_use', socket.id)) return;
+
             // Enforce the moderator "only presenter can create/edit/delete polls" rule server-side.
             if (room._moderator && room._moderator.polls_cant_create) {
                 const isPresenter = isPeerPresenter(socket.room_id, socket.id, peer_name, peer_uuid);
@@ -6881,7 +7137,7 @@ function startServer() {
 
             if (roomPolls[index]) {
                 roomPolls.splice(index, 1);
-                room.sendToAll('updatePolls', room.convertPolls(roomPolls));
+                room.sendToAll('updatePolls', room.convertPolls(roomPolls), 'polls_cant_use');
                 log.debug('[Poll] deletePoll', { room_id: socket.room_id, polls: roomPolls.length });
             }
         });
@@ -6938,6 +7194,7 @@ function startServer() {
             const room_id = socket.room_id;
             const { room, peer } = getRoomAndPeer(socket);
             if (!room || !peer || isPeerInLobby(peer) || peer.isMediaOnly) return;
+            if (room._moderator?.polls_cant_use && !room.isAllowedBy('polls_cant_use', socket.id)) return;
 
             const { action, quiz_id } = data;
 
@@ -7027,6 +7284,7 @@ function startServer() {
             for (const peer_id of room.getAdmittedPeerIds()) {
                 const peer = room.getPeer(peer_id);
                 if (!peer || peer.isMediaOnly) continue;
+                if (room._moderator?.polls_cant_use && !room.isAllowedBy('polls_cant_use', peer_id)) continue;
                 room.send(peer_id, 'quiz', {
                     action: 'update',
                     quiz: RoomQuizzes.toPublic(
@@ -7077,11 +7335,15 @@ function startServer() {
             return { room, peer_name, isPresenter };
         };
 
+        const isEditorReadOnly = ({ room, isPresenter }) =>
+            (!isPresenter && room.getEditorLock()) ||
+            (!!room._moderator?.editor_cant_use && !room.isAllowedBy('editor_cant_use', socket.id));
+
         socket.on('editorChange', (dataObject) => {
             const sender = getEditorSender();
             if (!sender) return;
 
-            if (!sender.isPresenter && sender.room.getEditorLock()) {
+            if (isEditorReadOnly(sender)) {
                 log.debug('editorChange blocked: editor is locked and sender is not presenter', {
                     peer_name: sender.peer_name,
                 });
@@ -7107,7 +7369,7 @@ function startServer() {
             const { room, isPresenter, peer_name } = sender;
 
             // Participants may only clean the shared editor while it is unlocked.
-            const allowed = isPresenter || (data.action === 'clean' && !room.getEditorLock());
+            const allowed = !isEditorReadOnly(sender) && (isPresenter || data.action === 'clean');
             if (!['open', 'close', 'clean', 'lock', 'unlock'].includes(data.action) || !allowed) {
                 log.debug('editorActions blocked', { action: data.action, peer_name, isPresenter });
                 return;
@@ -7129,7 +7391,7 @@ function startServer() {
             if (!sender) return;
 
             // Replaces the whole shared document for every peer: presenter only.
-            if (!sender.isPresenter) {
+            if (!sender.isPresenter || isEditorReadOnly(sender)) {
                 log.debug('editorUpdate blocked: sender is not presenter', { peer_name: sender.peer_name });
                 return;
             }
@@ -7141,8 +7403,33 @@ function startServer() {
         });
 
         socket.on('disconnect', (reason) => {
+            const peer = roomExists(socket) ? getPeer(socket) : null;
+
+            if (PeerSession.canHold(socket, peer, reason)) {
+                log.debug('[Disconnect] - connection lost, wait for the peer to come back', {
+                    peer_id: socket.id,
+                    peer_name: peer.peer_name,
+                    reason,
+                });
+                return PeerSession.hold(socket.id, {
+                    room_id: socket.room_id,
+                    room_unlock: socket.roomUnlock,
+                    peer_name: peer.peer_name,
+                    peer_uuid: peer.peer_uuid,
+                    leave: () => {
+                        // The room may have been closed, or opened again, in the meantime
+                        if (roomExists(socket) && getPeer(socket) === peer) leaveOnDisconnect(reason);
+                    },
+                });
+            }
+
+            leaveOnDisconnect(reason);
+        });
+
+        function leaveOnDisconnect(reason) {
             chatTranslationLimiter?.remove(socket.id);
             aiUsageLimiter.removePeer(socket.id);
+            geoLocationRequests.removePeer(socket.id);
 
             if (!roomExists(socket)) {
                 // Clean up socket listeners even if room doesn't exist
@@ -7228,7 +7515,58 @@ function startServer() {
 
             // Clean up all socket event listeners to prevent memory leaks
             socket.removeAllListeners();
+        }
+
+        // The page reconnected and is still in the room: what the server knows about its media, to align it
+        socket.on('resumeSession', (data, callback) => {
+            const { room, peer } = getRoomAndPeer(socket);
+
+            // Given up by the page while it was offline: the others would see its frozen media next to the new one
+            if (Array.isArray(data?.transport_ids)) {
+                for (const transport of [...peer.transports.values()]) {
+                    if (!data.transport_ids.includes(transport.id) && !transport.closed) transport.close();
+                }
+            }
+
+            callback({
+                producers: Array.from(peer.producers.values()).map(({ id, kind, paused, appData }) => ({
+                    id,
+                    kind,
+                    paused,
+                    type: appData?.mediaType,
+                })),
+                peer_audio: peer.peer_audio,
+                peer_hand: peer.peer_hand,
+                peer_counts: room.getPeersCount(),
+                chat_peer_counts: room.getChatPeersCount(),
+            });
         });
+
+        // Give a peer that comes back its place in the room, with the events it missed
+        function resumePeer() {
+            const held = PeerSession.release(socket.id);
+            if (!held) return;
+
+            const missedEvents = roomList
+                .get(held.room_id)
+                ?.getMissedEvents(socket.id, socket.handshake.auth?.lastEventSeq);
+            // Too much was lost: it has to join again
+            if (!missedEvents) return held.leave();
+
+            socket.room_id = held.room_id;
+            socket.roomUnlock = held.room_unlock;
+
+            for (const { action, data, seq } of missedEvents) socket.emit(action, data, seq);
+
+            log.debug('Peer is back', {
+                peer_id: socket.id,
+                peer_name: held.peer_name,
+                room_id: held.room_id,
+                missed_events: missedEvents.length,
+            });
+        }
+
+        resumePeer();
 
         socket.on('exitRoom', (_, callback) => {
             if (!roomExists(socket)) {
@@ -7333,6 +7671,13 @@ function startServer() {
         function getAIDenial(socket, provider) {
             const { room, peer } = getRoomAndPeer(socket);
             if (!peer || isPeerInLobby(peer)) return 'Room not found';
+
+            // The assistants are part of the chat
+            if (room._moderator?.chat_cant_use && !room.isAllowedBy('chat_cant_use', socket.id)) {
+                return room.featurePolicy?.isLocked('chat_cant_use')
+                    ? 'Your administrator turned this feature off'
+                    : 'The moderator turned this feature off for guests';
+            }
 
             const denial = room.aiAccess.getDenial(provider, socket.id, isRoomPresenter(room.id, socket.id));
             if (!denial) return null;
@@ -7531,6 +7876,8 @@ function startServer() {
 
         if (!policy || !moderator[policy]) return null;
 
+        if (room.featurePolicy?.isOff(policy)) return policy;
+
         return isPeerPresenter(socket.room_id, socket.id, peer.peer_name, peer.peer_uuid) ? null : policy;
     }
 
@@ -7560,6 +7907,26 @@ function startServer() {
             .getAdmittedPeerIds()
             .filter((peerId) => peerId !== exceptPeerId && isRoomPresenter(room.id, peerId));
         notifyAIAccess(room, { peerIds, silent: true });
+    }
+
+    function inheritModerator(room) {
+        const mainRoom = roomList.get(getBreakoutMainRoomId(room.id));
+        if (mainRoom && mainRoom !== room) room.inheritModerator(mainRoom);
+    }
+
+    // The rules of a main room changed: its open breakout rooms follow
+    function syncBreakoutModerator(mainRoom) {
+        for (const room of roomList.values()) {
+            if (room === mainRoom || getBreakoutMainRoomId(room.id) !== mainRoom.id) continue;
+            const wasHostOnly = room.isHostOnlyRecording();
+            room.inheritModerator(mainRoom);
+            room.stopGuestScreens();
+            room.sendToAll('updateRoomModeratorALL', room._moderator);
+            const isHostOnly = room.isHostOnlyRecording();
+            if (isHostOnly !== wasHostOnly) {
+                room.sendToAll('roomAction', isHostOnly ? 'hostOnlyRecordingOn' : 'hostOnlyRecordingOff');
+            }
+        }
     }
 
     function inheritAIAccess(room) {
@@ -7922,11 +8289,11 @@ function startServer() {
         return { allowed: true, fixedName: !!hostUser?.displayname };
     }
 
-    async function getPeerGeoLocation(ip) {
+    async function getPeerGeoLocation(ip, options = {}) {
         const endpoint = config?.integrations?.IPLookup?.getEndpoint(ip);
         const headers = config?.integrations?.IPLookup?.getHeaders?.() || {};
         log.debug('Get peer geo', { ip: ip, endpoint: endpoint });
-        const requestOptions = Object.keys(headers).length > 0 ? { headers } : undefined;
+        const requestOptions = Object.keys(headers).length > 0 ? { ...options, headers } : options;
         return (
             axios
                 .get(endpoint, requestOptions)
@@ -7934,6 +8301,12 @@ function startServer() {
                 // Log only the message: the axios error includes the Authorization header (API key)
                 .catch((error) => log.error('Get peer geo error', error.message))
         );
+    }
+
+    async function getPeerCountry(peer_ip) {
+        const ip = String(peer_ip || '').replace(/^::ffff:/i, '');
+        if (!net.isIP(ip) || Validator.isPrivateOrLoopbackHost(ip)) return null;
+        return getCountry(await getPeerGeoLocation(ip, { timeout: 5000 }));
     }
 
     function getIP(req) {

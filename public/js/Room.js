@@ -9,7 +9,7 @@ if (location.href.substr(0, 5) !== 'https') location.href = 'https' + location.h
  * @link    Official Live demo: https://sfu.mirotalk.com
  * @license Open source: AGPLv3 | Commercial/closed source (official channel): https://docs.mirotalk.com/sites/sfu/
  * @author  Miroslav Pejic - miroslav.pejic.85@gmail.com
- * @version 3.1.66
+ * @version 3.1.86
  *
  */
 
@@ -39,21 +39,33 @@ const showDocumentPipBtn = !isEmbedded && 'documentPictureInPicture' in window;
  * @property {string[]} transports - The transport mechanisms to use. Default: ['polling', 'websocket']. Here, only ['websocket'] is used.
  * @property {boolean} reconnection - Whether to automatically reconnect if connection is lost. Default: true.
  * @property {number} reconnectionAttempts - Maximum number of reconnection attempts before giving up. Default: Infinity. Here, set to 10.
- * @property {number} reconnectionDelay - How long to initially wait before attempting a new reconnection (in ms). Default: 1000. Here, set to 3000.
+ * @property {number} reconnectionDelay - How long to initially wait before attempting a new reconnection (in ms), then doubled at each attempt. Default: 1000.
  * @property {number} reconnectionDelayMax - Maximum amount of time to wait between reconnections (in ms). Default: 5000. Here, set to 15000.
  * @property {number} timeout - Connection timeout before an error is emitted (in ms). Default: 20000.
+ * @property {Function} auth - Lets the server recognize this page when it reconnects, and send again the events it missed.
  * @property {Object} query - Sends the room id with the handshake so a load balancer can keep all peers of a room on the same node.
  */
 let room_id = getRoomId();
 
+// Secret of this page: the server derives my peer id from it
+const sessionKey = Array.from(window.crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+    byte.toString(16).padStart(2, '0')
+).join('');
+let lastEventSeq = 0;
+
 const socket = io({
+    auth: (callback) => callback({ sessionKey, lastEventSeq }),
     query: { room: room_id },
     transports: ['websocket'],
     reconnection: true,
     reconnectionAttempts: 10,
-    reconnectionDelay: 3000,
+    reconnectionDelay: 1000,
     reconnectionDelayMax: 15000,
     timeout: 20000,
+});
+
+socket.onAny((event, data, seq) => {
+    if (Number.isInteger(seq)) lastEventSeq = seq;
 });
 
 let survey = {
@@ -476,6 +488,7 @@ let hand = false;
 let camera = 'user';
 let sessionVideoMirror = true;
 
+let isTranscriptionEnabled = true; // on this server, whatever this browser supports
 let gestureHandRaiseEnabled = false;
 let handGestureManager = null;
 
@@ -840,6 +853,7 @@ async function initClient() {
         setTippy('chatPasteButton', 'Paste', 'top');
         setTippy('chatSendButton', 'Send', 'top');
         setTippy('showChatOnMsg', 'Open chat on new messages', 'bottom');
+        setTippy('chatOnVideoRow', 'Show new messages over the video instead of opening the chat', 'bottom');
         setTippy('speechIncomingMsg', 'Read incoming messages aloud', 'bottom');
         setTippy('chatTime12h', 'Use 12-hour AM/PM time', 'bottom');
         setTippy('chatSpeechStartButton', 'Start speech recognition', 'top');
@@ -3287,6 +3301,11 @@ function shareRoomByEmail() {
 // JOIN ROOM
 // ####################################################
 
+function setMyPeerName(name) {
+    peer_name = name;
+    userName.innerText = name;
+}
+
 function joinRoom(peer_name, room_id) {
     if (rc && rc.isConnected()) {
         console.log('Already connected to a room');
@@ -3379,6 +3398,7 @@ function roomIsReady() {
 
     speechRecognition && BUTTONS.main.speechRecButton ? show(speechRecButton) : (BUTTONS.main.speechRecButton = false);
 
+    isTranscriptionEnabled = BUTTONS.main.transcriptionButton;
     transcription.isSupported() && BUTTONS.main.transcriptionButton
         ? show(transcriptionButton)
         : (BUTTONS.main.transcriptionButton = false);
@@ -3499,8 +3519,10 @@ function roomIsReady() {
     handleChatTranslatePicker();
     handleRoomEmojiPicker();
     handleEditor();
+    rc.updateEditorAccess();
     loadSettingsFromLocalStorage();
     startSessionTimer();
+    initTileControls();
     handleButtonsBar();
     anchorSplitMenus();
     handleDropdownHover();
@@ -3936,8 +3958,9 @@ function startSessionTimer() {
     setInterval(function printTime() {
         const callElapsedTime = getTimeToString(Date.now() - callStartTime);
         sessionTime.innerText = callElapsedTime;
-        const myCurrentSessionTime = document.querySelector('.current-session-time.notranslate');
-        if (myCurrentSessionTime) myCurrentSessionTime.innerText = callElapsedTime;
+        document.querySelectorAll('.current-session-time').forEach((el) => {
+            el.innerText = callElapsedTime;
+        });
     }, 1000);
 }
 
@@ -4220,6 +4243,7 @@ function handleButtons() {
     };
     // Polls
     pollButton.onclick = () => {
+        if (rc.isGuestFeatureBlocked('polls')) return;
         rc.togglePoll();
     };
     pollMaxButton.onclick = () => {
@@ -4312,6 +4336,7 @@ function handleButtons() {
         filterBreakoutParticipants();
     });
     editorButton.onclick = () => {
+        if (rc.isGuestFeatureBlocked('editor')) return;
         // Hidden behind the whiteboard: bring it back to the stage instead of closing it
         rc.parkedStagePanel === editorRoom ? rc.toggleEditorPin() : rc.toggleEditor();
         if (isPresenter && !rc.editorIsLocked()) {
@@ -4355,6 +4380,7 @@ function handleButtons() {
         rc.editorRedo();
     };
     transcriptionButton.onclick = () => {
+        if (rc.isGuestFeatureBlocked('transcription')) return;
         transcription.toggle();
     };
     transcriptionCloseBtn.onclick = () => {
@@ -4418,7 +4444,9 @@ function handleButtons() {
         rc.chatMinimize();
     };
     chatCleanTextButton.onclick = () => {
+        isChatPasteTxt = false;
         rc.cleanMessage();
+        if (!isMobileDevice) chatMessage.focus();
     };
     chatPasteButton.onclick = () => {
         rc.pasteMessage();
@@ -4470,6 +4498,8 @@ function handleButtons() {
         isRecording ? stopRecButton.click() : startRecButton.click();
     };
     startRecButton.onclick = () => {
+        // Hidden, but voice commands still get here
+        if (!canManageServerRecording()) return userLog('warning', 'Recording is not allowed', 'top-end');
         rc.startRecording();
     };
     stopRecButton.onclick = () => {
@@ -4486,6 +4516,7 @@ function handleButtons() {
         rc.closeThenProduce(RoomClient.mediaType.video, null, true);
     };
     raiseHandButton.onclick = () => {
+        if (rc.isGuestFeatureBlocked('hand')) return;
         rc.updatePeerInfo(peer_name, socket.id, 'hand', true);
         hideClassElements('videoMenuBar');
     };
@@ -4493,8 +4524,7 @@ function handleButtons() {
         rc.updatePeerInfo(peer_name, socket.id, 'hand', false);
     };
     startAudioButton.onclick = async () => {
-        const moderator = rc.getModerator();
-        if (moderator.audio_cant_unmute) {
+        if (rc.isAudioLockedByModerator()) {
             return userLog('warning', 'The moderator does not allow you to unmute', 'top-end', 6000);
         }
         if (isPushToTalkActive) return;
@@ -4534,8 +4564,7 @@ function handleButtons() {
     });
 
     startVideoButton.onclick = async () => {
-        const moderator = rc.getModerator();
-        if (moderator.video_cant_unhide) {
+        if (rc.isVideoLockedByModerator()) {
             return userLog('warning', 'The moderator does not allow you to unhide', 'top-end', 6000);
         }
         if (isMediaUnavailable('video')) return showMediaUnavailable('video');
@@ -4554,8 +4583,7 @@ function handleButtons() {
         // await rc.pauseProducer(RoomClient.mediaType.video);
     };
     startScreenButton.onclick = async () => {
-        const moderator = rc.getModerator();
-        if (moderator.screen_cant_share) {
+        if (rc.isGuestFeatureOff('screen')) {
             return userLog('warning', 'The moderator does not allow you to share the screen', 'top-end', 6000);
         }
         await rc.produce(RoomClient.mediaType.screen);
@@ -4625,7 +4653,7 @@ function handleButtons() {
     };
     videoCloseBtn.onclick = () => {
         if (rc.isShareMediaViewer()) return;
-        if (rc._moderator.media_cant_sharing) {
+        if (rc.isGuestFeatureOff('media')) {
             return userLog('warning', 'The moderator does not allow you close this media', 'top-end', 6000);
         }
         if (!rc.canControlShareMedia()) return rc.warnShareMediaLocked();
@@ -4641,6 +4669,7 @@ function handleButtons() {
         rc.hideFileTransfer();
     };
     whiteboardButton.onclick = () => {
+        if (rc.isGuestFeatureBlocked('whiteboard')) return;
         // Hidden behind the editor: bring it back to the stage instead of closing it
         rc.parkedStagePanel === whiteboard ? pinWhiteboard() : toggleWhiteboard();
     };
@@ -4648,6 +4677,7 @@ function handleButtons() {
         rc.toggleDocumentPIP();
     };
     snapshotRoomButton.onclick = () => {
+        if (rc.isGuestFeatureBlocked('snapshot')) return;
         rc.snapshotRoom();
     };
     whiteboardPencilBtn.onclick = () => {
@@ -5676,6 +5706,14 @@ function handleSelects() {
         lS.setSettings(localStorageSettings);
         e.target.blur();
     };
+    chatOnVideoOptions.onclick = (e) => {
+        e.stopPropagation(); // keep the menu open
+        const option = e.target.closest('[data-chat-on-video]');
+        if (!option) return;
+        setChatOnVideo(option.dataset.chatOnVideo);
+        localStorageSettings.chat_on_video = rc.chatOnVideo.position;
+        lS.setSettings(localStorageSettings);
+    };
     speechIncomingMsg.onchange = (e) => {
         rc.speechInMessages = e.currentTarget.checked;
         if (!rc.speechInMessages) rc.stopSpeaking();
@@ -5786,14 +5824,6 @@ function handleSelects() {
         lS.setSettings(localStorageSettings);
         e.target.blur();
     };
-    switchEveryoneCantShareScreen.onchange = (e) => {
-        const screenCantShare = e.currentTarget.checked;
-        rc.updateRoomModerator({ type: 'screen_cant_share', status: screenCantShare });
-        rc.roomMessage('screen_cant_share', screenCantShare);
-        localStorageSettings.moderator_screen_cant_share = screenCantShare;
-        lS.setSettings(localStorageSettings);
-        e.target.blur();
-    };
     switchEveryoneCantDrawScreenAnnotations.onchange = (e) => {
         const screenAnnotationsCantDraw = e.currentTarget.checked;
         rc.updateRoomModerator({ type: 'screen_annotations_cant_draw', status: screenAnnotationsCantDraw });
@@ -5834,14 +5864,6 @@ function handleSelects() {
         rc.setAIAccessMode('deepSeek', e.currentTarget.value);
         e.target.blur();
     };
-    switchEveryoneCantShareFiles.onchange = (e) => {
-        const filesCantShare = e.currentTarget.checked;
-        rc.updateRoomModerator({ type: 'files_cant_share', status: filesCantShare });
-        rc.roomMessage('files_cant_share', filesCantShare);
-        localStorageSettings.moderator_files_cant_share = filesCantShare;
-        lS.setSettings(localStorageSettings);
-        e.target.blur();
-    };
     switchEveryoneCantSaveEditor.onchange = (e) => {
         const editorCantSave = e.currentTarget.checked;
         rc.updateRoomModerator({ type: 'editor_cant_save', status: editorCantSave });
@@ -5855,14 +5877,6 @@ function handleSelects() {
         rc.updateRoomModerator({ type: 'whiteboard_cant_save', status: whiteboardCantSave });
         rc.roomMessage('whiteboard_cant_save', whiteboardCantSave);
         localStorageSettings.moderator_whiteboard_cant_save = whiteboardCantSave;
-        lS.setSettings(localStorageSettings);
-        e.target.blur();
-    };
-    switchEveryoneCantMediaSharing.onchange = (e) => {
-        const mediaCantSharing = e.currentTarget.checked;
-        rc.updateRoomModerator({ type: 'media_cant_sharing', status: mediaCantSharing });
-        rc.roomMessage('media_cant_sharing', mediaCantSharing);
-        localStorageSettings.moderator_media_cant_sharing = mediaCantSharing;
         lS.setSettings(localStorageSettings);
         e.target.blur();
     };
@@ -5882,6 +5896,7 @@ function handleSelects() {
         lS.setSettings(localStorageSettings);
         e.target.blur();
     };
+    handleGuestPermissions();
     switchDisconnectAllOnLeave.onchange = (e) => {
         const disconnectAll = e.currentTarget.checked;
         rc.roomMessage('disconnect_all_on_leave', disconnectAll);
@@ -5963,7 +5978,7 @@ function handleKeyboardShortcuts() {
                     hand ? lowerHandButton.click() : raiseHandButton.click();
                     break;
                 case 'c':
-                    if (notPresenter && !BUTTONS.main.chatButton) {
+                    if (notPresenter && !rc.isChatAvailable()) {
                         userLog('warning', 'The presenter has disabled your ability to open the chat', 'top-end');
                         break;
                     }
@@ -6153,8 +6168,7 @@ function handleInputs() {
     };
     chatMessage.oninput = function () {
         rc.emitChatTyping();
-        if (isChatPasteTxt) return;
-        this.value = replaceEmojiShortcuts(this.value);
+        if (!isChatPasteTxt) this.value = replaceEmojiShortcuts(this.value);
         rc.checkLineBreaks();
         updateChatCharCount();
     };
@@ -6163,6 +6177,16 @@ function handleInputs() {
         isChatPasteTxt = true;
         rc.checkLineBreaks();
     };
+
+    // The text wraps differently when the chat is opened, pinned or resized
+    if (typeof ResizeObserver !== 'undefined') {
+        let inputWidth = 0;
+        new ResizeObserver(() => {
+            if (chatMessage.offsetWidth === inputWidth) return;
+            inputWidth = chatMessage.offsetWidth;
+            requestAnimationFrame(() => rc.checkLineBreaks());
+        }).observe(chatMessage);
+    }
 }
 
 // ####################################################
@@ -6208,6 +6232,7 @@ function handleChatEmojiPicker() {
     // One pick closes the picker (Zoom/Teams style); Shift+click keeps it open to add several
     function addEmojiToMsg(data, event) {
         chatMessage.value += data.native;
+        rc.checkLineBreaks();
         if (event?.shiftKey) return;
         rc.setChatEmojiOpen(false);
         if (!isMobileDevice) chatMessage.focus();
@@ -6348,6 +6373,7 @@ function handleRoomEmojiPicker() {
     closeBtn.innerHTML = '<i class="fa fa-times" aria-hidden="true"></i>';
 
     header.appendChild(title);
+    closeBtn.id = 'roomEmojiCloseBtn';
     header.appendChild(closeBtn);
 
     const tabContainer = document.createElement('div');
@@ -6476,6 +6502,7 @@ function handleRoomEmojiPicker() {
     }
 
     emojiRoomButton.onclick = () => {
+        if (rc.isGuestFeatureBlocked('reactions')) return;
         toggleEmojiPicker();
     };
     raiseHandRoomReactionsBtn.onclick = () => {
@@ -6610,6 +6637,14 @@ function refreshSoundEventSwitches() {
     soundEventsResetBtn.classList.toggle('hidden', isLocked || !Object.keys(state.choices || {}).length);
 }
 
+function setChatOnVideo(position) {
+    rc.chatOnVideo.setPosition(position);
+    chatOnVideoOptions.querySelectorAll('[data-chat-on-video]').forEach((option) => {
+        option.setAttribute('aria-pressed', String(option.dataset.chatOnVideo === rc.chatOnVideo.position));
+    });
+    showChatOnMsg.disabled = rc.chatOnVideo.isOn(); // the messages on the video replace it
+}
+
 // ####################################################
 // LOAD SETTINGS FROM LOCAL STORAGE
 // ####################################################
@@ -6633,6 +6668,7 @@ function loadSettingsFromLocalStorage() {
     isShortcutsEnabled = localStorageSettings.keyboard_shortcuts;
     isBroadcastingEnabled = localStorageSettings.broadcasting;
     showChatOnMsg.checked = rc.showChatOnMessage;
+    setChatOnVideo(localStorageSettings.chat_on_video);
     transcriptShowOnMsg.checked = transcription.showOnMessage;
     transcriptSendToAll.checked = transcription.sendToAll;
     speechIncomingMsg.checked = rc.speechInMessages;
@@ -7052,7 +7088,7 @@ function setGestureHandRaise(enabled) {
 
 // Quick switches in the raise hand and camera menus (desktop), the setting itself lives in Settings > Video
 function isGestureHandRaiseAvailable() {
-    return typeof HandGesture !== 'undefined' && !!BUTTONS.main.raiseHandButton;
+    return typeof HandGesture !== 'undefined' && !!BUTTONS.main.raiseHandButton && !rc?.isGuestFeatureOff?.('hand');
 }
 
 function refreshGestureHandRaiseSwitches() {
@@ -7071,7 +7107,7 @@ function onGestureHandRaiseTrigger() {
 function syncGestureHandRaise() {
     if (typeof HandGesture === 'undefined') return;
 
-    if (!gestureHandRaiseEnabled) {
+    if (!gestureHandRaiseEnabled || rc?.isGuestFeatureOff?.('hand')) {
         // Setting turned off: also free the worker and the model
         handGestureManager?.dispose();
         return;
@@ -7304,8 +7340,66 @@ function handleButtonsBar() {
     isDesktopDevice
         ? document.body.addEventListener('mousemove', showButtonsHandler)
         : document.body.addEventListener('click', showButtonsHandler);
-    // Show/hide, wrapping on small screens and position changes all resize the bar
-    if (typeof ResizeObserver !== 'undefined') new ResizeObserver(syncButtonsBarReserve).observe(bottomButtons);
+    window.addEventListener('resize', syncButtonsBarSize);
+    // Show/hide, buttons added or removed, wrapping and position changes all resize the bar
+    if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(() => {
+            syncButtonsBarReserve();
+            requestAnimationFrame(syncButtonsBarSize);
+        }).observe(bottomButtons);
+    }
+}
+
+// Sizes of the buttons bar, biggest first. minButton: how far its buttons may shrink before trying the next size.
+const BUTTONS_BAR_SIZES = [
+    { name: 'full' },
+    { name: 'small', minButton: 38 },
+    { name: 'compact', minButton: 28 }, // Secondary buttons move into the settings extra menu
+];
+const BUTTONS_BAR_MARGIN = 8;
+const PHONE_MAX_WIDTH = 500;
+
+// Fit the bar in the free space: window width (minus a pinned side panel), or height when the bar is vertical
+function syncButtonsBarSize() {
+    if (!bottomButtons.offsetWidth) return; // Hidden: synced again when shown
+    const isVertical = bottomButtons.dataset.position === 'vertical';
+    const space = getButtonsBarSpace(isVertical);
+    const buttonSize = isVertical ? '--toolbar-btn-height' : '--toolbar-btn-width';
+    const sizes = window.innerWidth <= PHONE_MAX_WIDTH ? BUTTONS_BAR_SIZES.slice(-1) : BUTTONS_BAR_SIZES;
+
+    bottomButtons.style.setProperty('--toolbar-space', `${space}px`);
+    delete bottomButtons.dataset.wrap;
+
+    for (const { name, minButton } of sizes) {
+        bottomButtons.dataset.size = name;
+        bottomButtons.style.removeProperty('--toolbar-btn-width');
+        bottomButtons.style.removeProperty('--toolbar-btn-height');
+        placeToolbarOverflow(name === 'compact');
+
+        const excess = (isVertical ? bottomButtons.offsetHeight : bottomButtons.offsetWidth) - space;
+        if (excess <= 0) return;
+        if (!minButton) continue;
+
+        const button = parseFloat(getComputedStyle(bottomButtons).getPropertyValue(buttonSize));
+        const fitted = Math.floor(button - excess / countButtonsBarButtons());
+        bottomButtons.style.setProperty(buttonSize, `${Math.max(fitted, minButton)}px`);
+        if (fitted >= minButton) return;
+    }
+    bottomButtons.dataset.wrap = '';
+}
+
+function getButtonsBarSpace(isVertical) {
+    if (isVertical) return window.innerHeight - BUTTONS_BAR_MARGIN * 2;
+    // From the variable, not from the computed left: that one is animated while a panel is pinned
+    const left = getComputedStyle(document.documentElement).getPropertyValue('--bottom-btns-left');
+    const center = (window.innerWidth * (parseFloat(left) || 50)) / 100;
+    return Math.floor(Math.min(center, window.innerWidth - center) * 2) - BUTTONS_BAR_MARGIN * 2;
+}
+
+// Main buttons only: the chevrons, the menus and the effects badge keep their size
+function countButtonsBarButtons() {
+    const buttons = bottomButtons.querySelectorAll(':scope > button, :scope > div > button:not(.vfx-toolbar-off-btn)');
+    return [...buttons].filter((btn) => btn.offsetWidth).length || 1;
 }
 
 // Reserve room under the video grid only while the bottom bar is kept visible ("Buttons always visible"),
@@ -7396,7 +7490,9 @@ function showButtons() {
 }
 
 function setButtonsBarVisible(visible) {
+    const isShowing = visible && bottomButtons.style.display !== 'flex';
     bottomButtons.style.display = visible ? 'flex' : 'none';
+    if (isShowing) syncButtonsBarSize();
     toggleClassElements('username', visible ? 'flex' : 'none');
     toggleVideoEffectsBadges(visible);
     isButtonsVisible = visible;
@@ -7448,10 +7544,19 @@ function hideVideoMenuBar(videoBarId) {
         const menuBar = videoMenuBar[i];
         if (menuBar.id != videoBarId) {
             // Drop an unfinished entrance so it doesn't replay when the bar is shown again (or kept visible)
-            menuBar.classList.remove('animate__animated', 'animate__fadeInDown');
+            menuBar.classList.remove('animate__animated', 'animate__fadeInDown', 'animate__fadeIn');
             hide(menuBar);
         }
     }
+}
+
+// Camera tile controls hide when the pointer rests: without a mouse, a tap on the tile shows them again
+function initTileControls() {
+    const hideTapped = () => {
+        document.querySelectorAll('.tile-center-bar:not(.hidden)').forEach((bar) => hide(bar));
+        setCamerasBorderNone();
+    };
+    new TileControls(rc.isDesktopDevice ? undefined : hideTapped);
 }
 
 // https://animate.style
@@ -7721,31 +7826,31 @@ function setupSettingsExtraDropdown() {
     [...settingsExtraMenu.querySelectorAll('button'), ...TOOLBAR_OVERFLOW_BUTTONS()].forEach((btn) => {
         observer.observe(btn, { attributes: true, attributeFilter: ['class', 'style'] });
     });
+    // The moderator hides buttons to the guests with classes on the body
+    observer.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 }
 
-// Keep in sync with the compact toolbar media query in Room.css.
-const COMPACT_TOOLBAR_QUERY = '(max-width: 500px)';
-
-// On compact screens these leave the toolbar for the top of the settings extra menu, so the bar fits one row.
+// When the buttons bar is compact these leave the toolbar for the top of the settings extra menu, so the bar fits one row.
 const TOOLBAR_OVERFLOW_BUTTONS = () => [swapCameraButton, startScreenButton, stopScreenButton].filter(Boolean);
 
+let toolbarOverflowHomes = null;
+
 function setupToolbarOverflow() {
-    const anchor = getId('toolbarOverflowGroup');
-    if (!anchor || !BUTTONS.main.extraButton) return;
-    const buttons = TOOLBAR_OVERFLOW_BUTTONS();
-    const homes = buttons.map((btn) => {
+    if (!getId('toolbarOverflowGroup') || !BUTTONS.main.extraButton) return;
+    toolbarOverflowHomes = TOOLBAR_OVERFLOW_BUTTONS().map((btn) => {
         const home = document.createComment(btn.id);
         btn.before(home);
-        return home;
+        return { btn, home };
     });
-    const query = window.matchMedia(COMPACT_TOOLBAR_QUERY);
-    const place = () => {
-        if (query.matches) anchor.after(...buttons);
-        else buttons.forEach((btn, i) => homes[i].after(btn));
-        updateSettingsExtraGroups();
-    };
-    query.addEventListener('change', place);
-    place();
+    syncButtonsBarSize();
+}
+
+function placeToolbarOverflow(isCompact) {
+    if (!toolbarOverflowHomes?.length) return;
+    if (settingsExtraMenu.contains(toolbarOverflowHomes[0].btn) === isCompact) return;
+    if (isCompact) getId('toolbarOverflowGroup').after(...toolbarOverflowHomes.map(({ btn }) => btn));
+    else toolbarOverflowHomes.forEach(({ btn, home }) => home.after(btn));
+    updateSettingsExtraGroups();
 }
 
 function updateSettingsExtraGroups() {
@@ -7753,13 +7858,7 @@ function updateSettingsExtraGroups() {
         const ids = (header.dataset.buttons || '').split(',');
         const anyVisible = ids.some((id) => {
             const btn = document.getElementById(id.trim());
-            return (
-                btn &&
-                settingsExtraMenu.contains(btn) &&
-                !btn.classList.contains('hidden') &&
-                !btn.classList.contains('broadcast-limited') &&
-                btn.style.display !== 'none'
-            );
+            return btn && settingsExtraMenu.contains(btn) && getComputedStyle(btn).display !== 'none';
         });
         header.style.display = anyVisible ? '' : 'none';
     });
@@ -8377,7 +8476,7 @@ function setupQuickDeviceSwitchDropdowns() {
         appendMenuDivider(videoMenu);
 
         // Quick switches, also in Settings (Visual effects / Video)
-        const showAutoFraming = isVideoEffectsAvailable() && !rc.getModerator().video_cant_unhide;
+        const showAutoFraming = isVideoEffectsAvailable() && !rc.isVideoLockedByModerator();
         const showGestureHandRaise = isGestureHandRaiseAvailable();
         if (showAutoFraming) {
             appendMenuToggle(
@@ -8431,7 +8530,7 @@ function setupQuickDeviceSwitchDropdowns() {
             videoMenu.appendChild(virtualBgBtn);
         }
 
-        if (isVideoEffectsAvailable() && !rc.getModerator().video_cant_unhide) {
+        if (isVideoEffectsAvailable() && !rc.isVideoLockedByModerator()) {
             const effectsBtn = document.createElement('button');
             effectsBtn.type = 'button';
             const effectsIcon = document.createElement('i');
@@ -9908,7 +10007,7 @@ function wbGetObjectId(obj) {
 }
 
 function wbCanSyncObjects() {
-    return !wbIsApplyingRemote && (!wbIsLock || isPresenter) && rc.thereAreParticipants();
+    return !wbIsApplyingRemote && !isWhiteboardReadOnly() && rc.thereAreParticipants();
 }
 
 function wbGetEventPointer(event) {
@@ -9924,7 +10023,7 @@ function wbGetEventPointer(event) {
 
 function wbSyncParticipantPointer(event, active, force = false) {
     const pointer = wbGetEventPointer(event);
-    if (!pointer || !wbShowParticipantNames || wbIsApplyingRemote || (wbIsLock && !isPresenter)) return;
+    if (!pointer || !wbShowParticipantNames || wbIsApplyingRemote || isWhiteboardReadOnly()) return;
 
     const now = Date.now();
     if (!force && now - wbLastPointerEmitAt < 50) return;
@@ -10235,7 +10334,7 @@ function wbUpdate() {
 
 function wbCanvasToJson() {
     console.log('wbCanvasToJson called');
-    if (!isPresenter && wbIsLock) {
+    if (isWhiteboardReadOnly()) {
         console.log('Not presenter and whiteboard is locked. Exiting');
         return;
     }
@@ -10262,7 +10361,7 @@ function JsonToWbCanvas(json) {
         wbIsRedoing = false;
         wbIsApplyingRemote = false;
     });
-    if (!isPresenter && !wbCanvas.isDrawingMode && wbIsLock) {
+    if (!wbCanvas.isDrawingMode && isWhiteboardReadOnly()) {
         wbDrawing(false);
     }
 }
@@ -10380,20 +10479,14 @@ function whiteboardAction(data, emit = true) {
             break;
         case 'lock':
             if (!isPresenter) {
-                elemDisplay('whiteboardTitle', false);
-                elemDisplay('whiteboardOptions', false);
-                elemDisplay('whiteboardButton', false);
-                wbDrawing(false);
                 wbIsLock = true;
+                updateWhiteboardAccess();
             }
             break;
         case 'unlock':
             if (!isPresenter) {
-                elemDisplay('whiteboardTitle', true, 'flex');
-                elemDisplay('whiteboardOptions', true, 'flex');
-                elemDisplay('whiteboardButton', true, 'flex');
-                wbDrawing(true);
                 wbIsLock = false;
+                updateWhiteboardAccess();
             }
             break;
         case 'close':
@@ -10405,6 +10498,19 @@ function whiteboardAction(data, emit = true) {
             break;
         //...
     }
+}
+
+// Locked by a presenter, or left to the presenters by the moderator
+function isWhiteboardReadOnly() {
+    return (!isPresenter && wbIsLock) || rc.isGuestFeatureOff('whiteboard');
+}
+
+function updateWhiteboardAccess() {
+    const canDraw = !isWhiteboardReadOnly();
+    elemDisplay('whiteboardTitle', canDraw, 'flex');
+    elemDisplay('whiteboardOptions', canDraw, 'flex');
+    elemDisplay('whiteboardButton', canDraw && BUTTONS.main.whiteboardButton, 'flex');
+    wbDrawing(canDraw);
 }
 
 function wbDrawing(status) {
@@ -10784,6 +10890,7 @@ function getParticipantsList(peers) {
     const isChatGPTDisabled = rc.isAIChatDisabled('ChatGPT');
     const isDeepSeekDisabled = rc.isAIChatDisabled('DeepSeek');
     const isPublicChatDisabled = !!rc._moderator.chat_cant_publicly;
+    const isChatOff = rc.isGuestFeatureOff('chat');
 
     function renderAssistantStatus(isDisabled) {
         return isDisabled
@@ -10794,7 +10901,7 @@ function getParticipantsList(peers) {
     const chatGPT = BUTTONS.chat.chatGPT !== undefined ? BUTTONS.chat.chatGPT : true;
 
     // CHAT-GPT
-    if (chatGPT && (!isChatGPTDisabled || rc.canManageAIChat('ChatGPT'))) {
+    if (chatGPT && !isChatOff && (!isChatGPTDisabled || rc.canManageAIChat('ChatGPT'))) {
         const chatgpt_active = rc.chatPeerName === 'ChatGPT' ? ' active' : '';
 
         li = renderParticipantItem({
@@ -10813,7 +10920,7 @@ function getParticipantsList(peers) {
     const deepSeek = BUTTONS.chat.deepSeek !== undefined ? BUTTONS.chat.deepSeek : true;
 
     // DEEP-SEEK
-    if (deepSeek && (!isDeepSeekDisabled || rc.canManageAIChat('DeepSeek'))) {
+    if (deepSeek && !isChatOff && (!isDeepSeekDisabled || rc.canManageAIChat('DeepSeek'))) {
         const deepSeek_active = rc.chatPeerName === 'DeepSeek' ? ' active' : '';
 
         li += renderParticipantItem({
@@ -10884,9 +10991,12 @@ function getParticipantsList(peers) {
             );
         }
 
-        publicMenuItems += renderParticipantMenuGroup('Share');
+        const canSendFileToAll = BUTTONS.participantsList.sendFileAllButton && !rc.isFileSharingBlocked?.();
+        const canShareMediaToAll = !rc.isGuestFeatureOff('media');
 
-        if (BUTTONS.participantsList.sendFileAllButton) {
+        if (canSendFileToAll || canShareMediaToAll) publicMenuItems += renderParticipantMenuGroup('Share');
+
+        if (canSendFileToAll) {
             publicMenuItems += renderParticipantMenuItem(
                 renderParticipantActionButton({
                     buttonClass: 'btn-sm ml5',
@@ -10898,15 +11008,17 @@ function getParticipantsList(peers) {
             );
         }
 
-        publicMenuItems += renderParticipantMenuItem(
-            renderParticipantActionButton({
-                buttonClass: 'btn-sm ml5',
-                buttonId: 'sendVideoToAll',
-                onClick: `rc.shareVideo('all');`,
-                iconHtml: _PEER.sendVideo,
-                label: 'Share audio/video to all',
-            })
-        );
+        if (canShareMediaToAll) {
+            publicMenuItems += renderParticipantMenuItem(
+                renderParticipantActionButton({
+                    buttonClass: 'btn-sm ml5',
+                    buttonId: 'sendVideoToAll',
+                    onClick: `rc.shareVideo('all');`,
+                    iconHtml: _PEER.sendVideo,
+                    label: 'Share audio/video to all',
+                })
+            );
+        }
 
         if (BUTTONS.participantsList.ejectAllButton) {
             publicMenuItems += renderParticipantMenuGroup('Danger zone');
@@ -10949,7 +11061,7 @@ function getParticipantsList(peers) {
     }
 
     // Presenters keep it: it also holds the actions for all participants
-    if (!isPublicChatDisabled || canModerateChats) {
+    if (canModerateChats || (!isChatOff && !isPublicChatDisabled)) {
         li += renderParticipantItem({
             itemId: 'all',
             toId: 'all',
@@ -11163,7 +11275,7 @@ function getParticipantsList(peers) {
 
                 menuItems += renderParticipantMenuGroup('Share');
 
-                if (BUTTONS.participantsList.sendFileButton) {
+                if (BUTTONS.participantsList.sendFileButton && !rc.isFileSharingBlocked()) {
                     menuItems += renderParticipantMenuItem(
                         renderParticipantActionButton({
                             buttonClass: 'btn-sm ml5',
@@ -11175,15 +11287,17 @@ function getParticipantsList(peers) {
                     );
                 }
 
-                menuItems += renderParticipantMenuItem(
-                    renderParticipantActionButton({
-                        buttonClass: 'btn-sm ml5',
-                        buttonId: `${peer_id}___sendVideoTo`,
-                        onClick: `rc.shareVideo('${peer_id}', ${JSON.stringify(peer_name)});`,
-                        iconHtml: _PEER.sendVideo,
-                        label: 'Share audio/video',
-                    })
-                );
+                if (!rc.isGuestFeatureOff('media')) {
+                    menuItems += renderParticipantMenuItem(
+                        renderParticipantActionButton({
+                            buttonClass: 'btn-sm ml5',
+                            buttonId: `${peer_id}___sendVideoTo`,
+                            onClick: `rc.shareVideo('${peer_id}', ${JSON.stringify(peer_name)});`,
+                            iconHtml: _PEER.sendVideo,
+                            label: 'Share audio/video',
+                        })
+                    );
+                }
 
                 if (BUTTONS.participantsList.geoLocationButton) {
                     menuItems += renderParticipantMenuItem(
@@ -11192,7 +11306,7 @@ function getParticipantsList(peers) {
                             buttonId: `${peer_id}___geoLocation`,
                             onClick: `rc.askPeerGeoLocation('${peer_id}')`,
                             iconHtml: peer_geoLocation,
-                            label: 'Get geolocation',
+                            label: rc.isCountryOnly() ? 'Get country' : 'Get geolocation',
                         })
                     );
                 }
@@ -11271,7 +11385,7 @@ function getParticipantsList(peers) {
                     avatarSrc: avatarImg,
                     name: peer_name,
                     nameSuffix: `${peer_ai_badge} <span id="${peer_id}-unread-count" class="unread-count hidden"></span>`,
-                    statusHtml: renderParticipantStatus('Private messages'),
+                    statusHtml: isChatOff ? '' : renderParticipantStatus('Private messages'),
                     dropdownHtml,
                     buttonsHtml: renderParticipantButtons(buttons),
                 });
@@ -11285,7 +11399,9 @@ function getParticipantsList(peers) {
 
                 const canSendFile = BUTTONS.participantsList.sendFileButton && !rc.isFileSharingBlocked();
 
-                if (canSendFile || !isBroadcastingEnabled) {
+                const canShareMedia = !isBroadcastingEnabled && !rc.isGuestFeatureOff('media');
+
+                if (canSendFile || canShareMedia) {
                     menuItems += renderParticipantMenuGroup('Share');
                 }
 
@@ -11303,7 +11419,7 @@ function getParticipantsList(peers) {
                 }
 
                 // NO ROOM BROADCASTING
-                if (!isBroadcastingEnabled) {
+                if (canShareMedia) {
                     menuItems += renderParticipantMenuItem(
                         renderParticipantActionButton({
                             buttonClass: 'btn-sm ml5',
@@ -11354,7 +11470,7 @@ function getParticipantsList(peers) {
                     avatarSrc: avatarImg,
                     name: peer_name,
                     nameSuffix: ` <span id="${peer_id}-unread-count" class="unread-count hidden"></span>`,
-                    statusHtml: renderParticipantStatus('Private messages'),
+                    statusHtml: isChatOff ? '' : renderParticipantStatus('Private messages'),
                     dropdownHtml,
                     buttonsHtml: renderParticipantButtons(buttons),
                 });
@@ -12945,7 +13061,7 @@ function refreshVideoEffectsOutput() {
 }
 
 function showVideoEffectsTab() {
-    if (!isVideoEffectsAvailable() || rc?.getModerator?.().video_cant_unhide) return;
+    if (!isVideoEffectsAvailable() || rc?.isVideoLockedByModerator?.()) return;
     show(tabVideoEffectsBtn);
     updateDevicesNavLabel();
 }
@@ -13397,6 +13513,16 @@ window.addEventListener('popstate', (event) => {
     });
 });
 
+// Leaving the page is not a lost connection: tell it to the server
+window.addEventListener('pagehide', () => {
+    socket.off('disconnect');
+    socket.disconnect();
+});
+window.addEventListener('pageshow', (event) => {
+    // Restored from the back/forward cache, after leaving the room
+    if (event.persisted) window.location.reload();
+});
+
 // Intercept tab close, refresh, or direct URL navigation
 window.addEventListener('beforeunload', (e) => {
     // Save recording if in progress
@@ -13427,7 +13553,7 @@ function showAbout() {
         position: 'center',
         imageUrl: BRAND.about?.imageUrl && BRAND.about.imageUrl.trim() !== '' ? BRAND.about.imageUrl : image.about,
         customClass: { image: 'img-about' },
-        title: BRAND.about?.title && BRAND.about.title.trim() !== '' ? BRAND.about.title : 'WebRTC SFU v3.1.66',
+        title: BRAND.about?.title && BRAND.about.title.trim() !== '' ? BRAND.about.title : 'WebRTC SFU v3.1.86',
         html: renderRoomTemplate('popupAboutTemplate', {
             html: {
                 aboutContent: BRAND.about.html,

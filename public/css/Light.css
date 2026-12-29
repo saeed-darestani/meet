@@ -31,7 +31,14 @@ The other stylesheets follow --ink and --ink-rgb, so only the exceptions are her
 
 /* Over a video or shared media: white on dark, like in the dark themes */
 [data-scheme='light']
-    :is(.Camera, .pinned-video-container, .screen-cam-overlay, #videoAIContainer):not([data-camera-off='true']) {
+    :is(
+        .Camera,
+        .pinned-video-container,
+        .screen-cam-overlay,
+        .init-video-container,
+        .settings-video-preview,
+        #videoAIContainer
+    ):not([data-camera-off='true']) {
     --ink: #fff;
     --ink-rgb: 255, 255, 255;
     --fg-1: rgba(255, 255, 255, 0.95);
@@ -189,11 +196,6 @@ html[data-scheme='light'] body .flatpickr-calendar {
 
 [data-scheme='light'] .form-switch.form-switch-md .form-check-input:not(:checked) {
     background-color: #6e6e78;
-    background-image: radial-gradient(circle, #fff 0 11px, transparent 12px);
-}
-
-[data-scheme='light'] .form-switch.form-switch-md:not(:has(.form-check-input:checked))::after {
-    color: #fff;
 }
 
 [data-scheme='light'] .share-media-popup__field input {
@@ -256,7 +258,6 @@ html[data-scheme='light'] body .flatpickr-calendar {
         .quiz-pane .poll-badge-closed,
         .recording-time,
         .chat-char-count.is-limit,
-        .chat-clear-text-btn:hover,
         .chat-peer-badge.whip,
         .whip-name-badge,
         .vfx-error,
