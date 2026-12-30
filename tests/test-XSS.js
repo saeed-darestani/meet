@@ -275,4 +275,85 @@ describe('test-XSS', () => {
             attrSafe.should.containEql('&gt;');
         });
     });
+
+    describe('11. Chat messages', () => {
+        const chat = (peer_msg) => checkXSS({ peer_msg }, ['peer_msg']).peer_msg;
+
+        it('should keep the address of a link', () => {
+            const url = 'https://example.com/files/My%20File%20%2342.pdf?next=%2Fa%3Fx%3D1%26y%3D2&amp;notify=0';
+            const link = `<a href="${url}" target="_blank">${url}</a>`;
+            chat(link).should.equal(link);
+            chat('100%25 sure').should.equal('100%25 sure');
+        });
+
+        it('should keep text in angle brackets', () => {
+            const text = 'use List&lt;String&gt;, write to John &lt;john@example.com&gt;';
+            chat(text).should.equal(text);
+        });
+
+        it('should keep line breaks and Markdown formatting', () => {
+            [
+                '<pre>one\ntwo\nthree</pre>',
+                '<p><strong>bold</strong> <em>it</em> <del>old</del><br>next</p>',
+                '<ol start="3">\n<li>three</li>\n</ol>',
+                '<p><img src="https://example.com/a.png" alt="a"></p>',
+                '<pre><code class="language-js">if (a &lt; 2) b();\n</code></pre>',
+                '<table><thead><tr><th align="right">n</th></tr></thead><tbody><tr><td align="right">1</td></tr></tbody></table>',
+            ].forEach((html) => chat(html).should.equal(html));
+        });
+
+        it('should still remove scripts, event handlers and dangerous links', () => {
+            chat('<script>alert(1)</script>hi').should.equal('hi');
+            chat('<pre onclick="alert(1)">x</pre>').should.equal('<pre>x</pre>');
+            chat('<img src="x" onerror="alert(1)">').should.equal('<img src="x">');
+            chat('<a href="JaVaScRiPt:alert(1)">x</a>').should.equal('<a>x</a>');
+            chat('<iframe src="https://example.com"></iframe><form><input></form>').should.equal('');
+        });
+
+        it('should not change how the other fields are checked', () => {
+            const data = checkXSS({ peer_msg: 'a%26b', room_id: 'My%20Room', list: ['%3Cb%3E', ['x%20y']] }, [
+                'peer_msg',
+            ]);
+            data.should.deepEqual({ peer_msg: 'a%26b', room_id: 'My Room', list: ['', ['x y']] });
+            checkXSS({ peer_msg: 'a%26b' }).peer_msg.should.equal('a&b');
+            checkXSS({ peer_msg: { x: '<script>1</script>' } }, ['peer_msg']).peer_msg.x.should.equal('');
+        });
+    });
+
+    describe('12. Too complex HTML', () => {
+        const hostile = {
+            'nested tags': '<table><tr><td>'.repeat(3000),
+            'closing tags the parser ignores': '<div><table><tr><td></div></td></tr></table>'.repeat(3000),
+            'closing tags in attributes and comments': '<div title="</div>"><!--</div>-->'.repeat(3000),
+            'many attributes': `<a ${Array.from({ length: 30000 }, (_, i) => `a${i}`).join(' ')}>x</a>`,
+            'many elements': '<p>x</p>'.repeat(100000),
+        };
+
+        for (const [name, html] of Object.entries(hostile)) {
+            it(`should drop ${name} without freezing the server`, () => {
+                const start = Date.now();
+                checkXSS({ a: html, peer_msg: html }, ['peer_msg']).should.deepEqual({ a: '', peer_msg: '' });
+                (Date.now() - start).should.be.below(1000);
+            });
+        }
+
+        it('should limit all the strings of a call together', () => {
+            const start = Date.now();
+            checkXSS(Array(50000).fill('<p>x</p>')).at(-1).should.equal('');
+            (Date.now() - start).should.be.below(3000);
+        });
+
+        it('should keep big data without tags and long formatted text', () => {
+            const canvas = JSON.stringify({ text: 'a < b', src: 'x'.repeat(2000000) });
+            checkXSS({ canvas }).canvas.length.should.be.above(2000000);
+            const text = '<p>line</p>'.repeat(3000);
+            checkXSS(text).should.equal(text);
+        });
+
+        it('should never return the original data on errors', () => {
+            const nested = JSON.parse('['.repeat(20000) + ']'.repeat(20000));
+            checkXSS({ peer_name: '<img src=x onerror=alert(1)>', nested }).should.deepEqual({});
+            checkXSS(nested).should.deepEqual([]);
+        });
+    });
 });

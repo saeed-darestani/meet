@@ -595,6 +595,8 @@
 .chat .chat-history .message-data img {
     border-radius: 50%;
     width: 36px;
+    height: 36px;
+    object-fit: cover;
 }
 
 .chat .chat-history .message-data-time {
@@ -636,6 +638,11 @@
 
 .chat .chat-history .message:after {
     display: none;
+}
+
+/* Plain text: keep the line breaks and the indentation. Links, Markdown and <pre> have their own elements */
+.chat .chat-history .message > span:not(:has(*)) {
+    white-space: pre-wrap;
 }
 
 .chat .chat-history .my-message {

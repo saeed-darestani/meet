@@ -2,7 +2,7 @@
 
 /**
  * ==============================================
- * MiroTalk SFU v3.1.86 - Configuration File
+ * MiroTalk SFU v3.1.94 - Configuration File
  * ==============================================
  *
  * This file contains all configurable settings for the MiroTalk SFU application.
@@ -139,11 +139,12 @@ module.exports = {
         /**
          * Security Settings
          * -----------------
-         * - trustProxy: Trust X-Forwarded-* headers
+         * - trustProxy: Number of reverse proxies in front of the server (X-Forwarded-For is read from the right),
+         *   false to ignore the header, true to use its first entry (only if the proxy overwrites it)
          * - ssl: SSL certificate paths
          * - cors: Cross-origin resource sharing
          */
-        trustProxy: process.env.TRUST_PROXY === 'true',
+        trustProxy: process.env.TRUST_PROXY === 'true' || Number(process.env.TRUST_PROXY) || false,
         ssl: {
             cert: process.env.SERVER_SSL_CERT || '../ssl/cert.pem',
             key: process.env.SERVER_SSL_KEY || '../ssl/key.pem',
@@ -727,7 +728,7 @@ module.exports = {
                 clientSecret: process.env.OIDC_CLIENT_SECRET || 'clientSecret',
 
                 // Session configuration
-                secret: process.env.OIDC_SECRET || 'mirotalksfu-oidc-secret',
+                secret: process.env.OIDC_SECRET || '', // Required when OIDC is enabled, the server won't start without it
                 authRequired: process.env.OIDC_AUTH_REQUIRED === 'true', // Whether all routes require authentication
                 auth0Logout: process.env.OIDC_AUTH_LOGOUT !== 'false', // Use provider's logout endpoint
 
@@ -762,7 +763,7 @@ module.exports = {
          * Core Settings:
          * --------------
          * - protected      : Enable/disable host protection globally
-         * - user_auth      : Require user authentication for host access
+         * - user_auth      : Require every participant to log in before joining (also with users_from_db=true)
          * - users_from_db  : Fetch users from API/database instead of local config
          * - maxAttempts    : Maximum login attempts before temporary block
          * - minBlockTime   : Block duration in minutes after max attempts exceeded

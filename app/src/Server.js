@@ -59,7 +59,7 @@ dev dependencies: {
  * @link    Official Live demo: https://sfu.mirotalk.com
  * @license Open source: AGPLv3 | Commercial/closed source (official channel): https://docs.mirotalk.com/sites/sfu/
  * @author  Miroslav Pejic - miroslav.pejic.85@gmail.com
- * @version 3.1.86
+ * @version 3.1.94
  *
  */
 
@@ -115,6 +115,8 @@ const ServerApi = require('./ServerApi');
 const { encodeRoom, getJoinRoomPath } = require('./RoomLink');
 const { getForcedExitTargets, scheduleForcedDisconnect } = require('./ForcedExit');
 const { getJwtKeys } = require('./JwtSecret');
+const { getOidcSecretProblem, isOidcSecretShort, MIN_SECRET_LENGTH } = require('./OidcSecret');
+const { resolveTrustProxy, getForwardedIp } = require('./ClientIp');
 const Logger = require('./Logger');
 const Validator = require('./Validator');
 const PeerSession = require('./PeerSession');
@@ -256,7 +258,13 @@ const io = socketIo(server, {
 });
 
 const host = config?.server?.hostUrl || `http://localhost:${config?.server?.listen?.port || 3010}`;
-const trustProxy = Boolean(config?.server?.trustProxy);
+const trustProxy = resolveTrustProxy(config);
+if (trustProxy === true) {
+    log.warn(
+        'TRUST_PROXY=true uses the first X-Forwarded-For entry, which a client can forge unless the proxy overwrites the header. ' +
+            'Set the number of proxies in front of the server instead (e.g. TRUST_PROXY=1).'
+    );
+}
 
 // Fail closed: refuse to start with a missing, weak or publicly known JWT secret.
 let jwtKeys;
@@ -637,6 +645,18 @@ function getChatGPTParams(messages) {
 // OpenID Connect
 const OIDC = config?.security?.oidc || { enabled: false };
 
+// Fail closed: with a missing or publicly known secret anyone can forge the OIDC session of any user
+if (OIDC.enabled) {
+    const problem = getOidcSecretProblem(OIDC.config?.secret);
+    if (problem) {
+        log.error(`${problem}. Set a strong secret (e.g. "openssl rand -hex 32") in OIDC_SECRET.`);
+        process.exit(1);
+    }
+    if (isOidcSecretShort(OIDC.config.secret)) {
+        log.warn(`OIDC_SECRET is weak: use at least ${MIN_SECRET_LENGTH} characters (e.g. "openssl rand -hex 32")`);
+    }
+}
+
 // directory
 const dir = {
     apiDocs: path.join(__dirname, '../api/docs'),
@@ -734,7 +754,8 @@ const roomList = new Map(); // All Rooms
 // WHIP (RFC 9725) ingestion: OBS, FFmpeg, GStreamer... publish into active rooms
 const whipServer = new WhipServer({ roomList, config: config?.media?.whip, jwtKey: jwtKeys.whip });
 
-const presenters = {}; // Collect presenters grp by roomId
+// No prototype: the keys are room names chosen by the clients
+const presenters = Object.create(null); // Collect presenters grp by roomId
 
 // IP cameras: camera list changes (added, status, removed) are pushed to the presenters of the room only,
 // participants just see the camera tiles
@@ -749,7 +770,7 @@ IpCamera.events.on('update', ({ room, cameras }) => {
 
 const breakoutAccess = new BreakoutAccess(); // Breakout room passes issued by main room presenters
 
-const streams = {}; // Collect all rtmp streams
+const streams = Object.create(null); // Collect all rtmp streams
 const STREAM_TIMEOUT_MS = 60 * 1000; // Cleanup orphaned streams after 60s of inactivity
 
 const webRtcServerActive = config.mediasoup.webRtcServerActive;
@@ -1467,7 +1488,7 @@ function startServer() {
                     isPeerValid = await isAuthPeer(username, password);
                     isPeerPresenter = presenter === '1' || presenter === 'true';
 
-                    if (isPeerPresenter && !hostCfg.users_from_db) {
+                    if (isPeerPresenter) {
                         const roomAllowedForUser = await isRoomAllowedForUser('Direct Join with token', username, room);
                         if (!roomAllowedForUser) {
                             log.warn('Direct Room Join for this User is Unauthorized', {
@@ -3180,6 +3201,14 @@ function startServer() {
                 return callback({ error: 'invalid room name' });
             }
 
+            // Security: socket.room_id drives the membership, presenter and eject/ban checks, so it can't
+            // change while the socket is a room member or another create/join is in progress.
+            const isMemberElsewhere = room_id !== socket.room_id && roomExists(socket) && getPeer(socket);
+            if (isMemberElsewhere || socket.creatingRoom || socket.pendingJoins > 0) {
+                log.warn('[createRoom] - Socket already bound to a room', { peer_id: socket.id, room_id });
+                return callback({ error: 'already in a room' });
+            }
+
             // Security: per-IP rate limit to prevent roomList spam/enumeration.
             const ip = getIpSocket(socket);
             if (!checkCreateRoomLimit(ip)) {
@@ -3201,6 +3230,7 @@ function startServer() {
             }
 
             socket.room_id = room_id;
+            socket.creatingRoom = true;
 
             try {
                 // Cluster: another node already hosts (or reserved) this room, send the client there
@@ -3220,15 +3250,17 @@ function startServer() {
                     room.close();
                     return callback({ error: 'already exists' });
                 }
-                roomList.set(socket.room_id, room);
+                roomList.set(room_id, room);
                 applyBreakoutRoomName(room);
                 inheritAIAccess(room);
                 inheritModerator(room);
-                log.debug('Created room', { room_id: socket.room_id });
-                callback({ room_id: socket.room_id });
+                log.debug('Created room', { room_id });
+                callback({ room_id });
             } catch (error) {
-                log.error('Create room failed', { room_id: socket.room_id, error: error.message });
+                log.error('Create room failed', { room_id, error: error.message });
                 callback({ error: 'Failed to initialize room' });
+            } finally {
+                socket.creatingRoom = false;
             }
         });
 
@@ -3279,6 +3311,15 @@ function startServer() {
         });
 
         socket.on('join', async (dataObject, cb) => {
+            socket.pendingJoins = (socket.pendingJoins || 0) + 1;
+            try {
+                await joinRoom(dataObject, cb);
+            } finally {
+                socket.pendingJoins--;
+            }
+        });
+
+        async function joinRoom(dataObject, cb) {
             if (!roomExists(socket)) {
                 return cb({
                     error: 'Room does not exist',
@@ -3344,6 +3385,7 @@ function startServer() {
             let authenticatedUsername = null;
             let authenticatedHostUser = null;
             let guestPermissions = null;
+            let roomAllowedForUser = false;
 
             // User Auth required or detect token, we check if peer valid
             if (hostCfg.user_auth || peer_token) {
@@ -3399,15 +3441,15 @@ function startServer() {
                         return cb('unauthorized');
                     }
                 } else {
-                    if (!hostCfg.users_from_db) return cb('unauthorized');
+                    // Security: a login is required wherever the accounts are stored (HOST_USERS or users_from_db)
+                    log.warn('[Join] - Missing token, user authentication required', { room_id: room.id });
+                    return cb('unauthorized');
                 }
 
-                if (!hostCfg.users_from_db) {
-                    const roomAllowedForUser = await isRoomAllowedForUser('[Join]', authenticatedUsername, room.id);
-                    if (!roomAllowedForUser) {
-                        log.warn('[Join] - Room not allowed for this peer', { peer_name, room_id: room.id });
-                        return cb('notAllowed');
-                    }
+                roomAllowedForUser = await isRoomAllowedForUser('[Join]', authenticatedUsername, room.id);
+                if (!roomAllowedForUser) {
+                    log.warn('[Join] - Room not allowed for this peer', { peer_name, room_id: room.id });
+                    return cb('notAllowed');
                 }
             }
 
@@ -3462,12 +3504,11 @@ function startServer() {
                 ? is_presenter || oidcPresenter
                 : shouldRegisterPresenter || isPeerPresenter(socket.room_id, socket.id, peer_name, peer_uuid);
 
-            if ((hostCfg.protected || hostCfg.user_auth) && isPresenter && !hostCfg.users_from_db) {
-                const roomAllowedForUser = await isRoomAllowedForUser('[Join]', authenticatedUsername, room.id);
-                if (!roomAllowedForUser) {
-                    log.warn('[Join] - Room not allowed for this peer', { peer_name, room_id: room.id });
-                    return cb('notAllowed');
-                }
+            // Security: with host protection a peer without a login can't become presenter
+            // (a peer with a token already passed the room check above)
+            if ((hostCfg.protected || hostCfg.user_auth) && isPresenter && !roomAllowedForUser) {
+                log.warn('[Join] - Presenter not allowed for this peer', { peer_name, room_id: room.id });
+                return cb('notAllowed');
             }
 
             // Security: admission checks must run BEFORE the peer is added to the room, otherwise a
@@ -3498,6 +3539,20 @@ function startServer() {
                 return cb('isTimeLimitReached');
             }
 
+            // Email body payload
+            const emailPayload = {
+                room_id: room.id,
+                peer_name: peer_name,
+                domain: socket.handshake.headers.host?.split(':')[0] || '',
+                os: os_name ? `${os_name} ${os_version}` : '',
+                browser: browser_name ? `${browser_name} ${browser_version}` : '',
+            };
+
+            // Security: the lobby status is server-owned and set BEFORE the peer is added to the room, so an
+            // error in the rest of the join can never leave a waiting guest admitted.
+            const isWaitingInLobby = (room.isLobbyEnabled() || room.isGlobalLobbyEnabled()) && !isPresenter;
+            data.peer_info.peer_lobby = isWaitingInLobby;
+
             // Remove old peer with same socket.id before adding new one
             const existingPeer = room.getPeer(socket.id);
             if (existingPeer) {
@@ -3518,7 +3573,7 @@ function startServer() {
 
             log.debug('[Join] - current active RTMP streams', activeStreams);
 
-            if (!(socket.room_id in presenters)) presenters[socket.room_id] = {};
+            if (!(socket.room_id in presenters)) presenters[socket.room_id] = Object.create(null);
 
             // Set the presenters
             const presenter = {
@@ -3569,20 +3624,10 @@ function startServer() {
                 log.debug('[Join] - Guest permissions from the token', { room_id: room.id, ...guestPermissions });
             }
 
-            // Email body payload
-            const emailPayload = {
-                room_id: room.id,
-                peer_name: peer_name,
-                domain: socket.handshake.headers.host.split(':')[0],
-                os: os_name ? `${os_name} ${os_version}` : '',
-                browser: browser_name ? `${browser_name} ${browser_version}` : '',
-            };
-
-            if ((room.isLobbyEnabled() || room.isGlobalLobbyEnabled()) && !isPresenter) {
+            if (isWaitingInLobby) {
                 log.debug(
                     'The user is currently waiting to join the room because the lobby is enabled, and they are not a presenter'
                 );
-                peer.updatePeerInfo({ type: 'lobby', status: true });
                 room.broadCast(socket.id, 'roomLobby', {
                     peer_id: peer_id,
                     peer_name: peer_name,
@@ -3651,7 +3696,7 @@ function startServer() {
             cb(roomJson);
 
             notifyAIAccessManagers(room, socket.id);
-        });
+        }
 
         socket.on('getRouterRtpCapabilities', (_, callback) => {
             if (!roomExists(socket)) {
@@ -4885,7 +4930,7 @@ function startServer() {
                 return;
             }
 
-            if (!(socket.room_id in presenters)) presenters[socket.room_id] = {};
+            if (!(socket.room_id in presenters)) presenters[socket.room_id] = Object.create(null);
 
             if (grant) {
                 presenters[socket.room_id][data.peer_id] = {
@@ -6111,9 +6156,12 @@ function startServer() {
         socket.on('message', (dataObject) => {
             if (!roomExists(socket)) return;
 
-            const data = checkXSS(dataObject);
+            // Same limit as editChatMessage
+            if (typeof dataObject?.peer_msg !== 'string' || dataObject.peer_msg.length > 100000) return;
 
-            if (!Validator.isValidData(data)) return;
+            const data = checkXSS(dataObject, ['peer_msg']);
+
+            if (!Validator.isValidData(data) || !data.peer_msg?.trim()) return;
 
             const { room, peer } = getRoomAndPeer(socket);
 
@@ -6293,7 +6341,7 @@ function startServer() {
             if (['ChatGPT', 'DeepSeek'].includes(to_peer_id)) return;
 
             if (dataObject.peer_msg.length > 100000) return;
-            const peer_msg = checkXSS(dataObject.peer_msg);
+            const { peer_msg } = checkXSS({ peer_msg: dataObject.peer_msg }, ['peer_msg']);
             if (typeof peer_msg !== 'string' || !peer_msg.trim()) return;
 
             const { room, peer } = getRoomAndPeer(socket);
@@ -8010,7 +8058,7 @@ function startServer() {
             const { username, password, presenter } = checkXSS(decodeToken(token));
             if (!(await isAuthPeer(username, password))) return false;
             const isPeerPresenter = presenter === '1' || presenter === 'true';
-            if (isPeerPresenter && !hostCfg.users_from_db) {
+            if (isPeerPresenter) {
                 return await isRoomAllowedForUser('Create room with token', username, room);
             }
             return true;
@@ -8138,7 +8186,7 @@ function startServer() {
 
     async function getUserAllowedRooms(username, password) {
         // Gel user allowed rooms from db...
-        if (hostCfg.protected && hostCfg.users_from_db && hostCfg.users_api_rooms_allowed) {
+        if ((hostCfg.protected || hostCfg.user_auth) && hostCfg.users_from_db && hostCfg.users_api_rooms_allowed) {
             try {
                 // Using either email or username, as the username can also be an email here.
                 const response = await axios.post(
@@ -8180,7 +8228,10 @@ function startServer() {
         return ['*'];
     }
 
-    async function isRoomAllowedForUser(message, username, room) {
+    async function isRoomAllowedForUser(message, username, roomId) {
+        // Permissions are set on the main room, its breakout rooms inherit them
+        const room = getBreakoutMainRoomId(roomId) || roomId;
+
         if (!username || !room) {
             log.debug('isRoomAllowedForUser - missing username or room', { username, room });
             return false;
@@ -8278,11 +8329,11 @@ function startServer() {
             } catch (error) {
                 return { allowed: false };
             }
-        } else if (!hostCfg.users_from_db) {
+        } else {
             return { allowed: false };
         }
 
-        if (!hostCfg.users_from_db && !(await isRoomAllowedForUser('[checkPeerName]', username, room_id))) {
+        if (!(await isRoomAllowedForUser('[checkPeerName]', username, room_id))) {
             return { allowed: false };
         }
 
@@ -8311,22 +8362,12 @@ function startServer() {
 
     function getIP(req) {
         // Security: only trust X-Forwarded-For when behind a trusted reverse proxy.
-        const forwarded = trustProxy ? req.headers['x-forwarded-for'] || req.headers['X-Forwarded-For'] : null;
-        if (forwarded) {
-            return forwarded.split(',')[0].trim();
-        }
-        return req.socket.remoteAddress || req.ip;
+        return getForwardedIp(req.headers, trustProxy) || req.socket.remoteAddress || req.ip;
     }
 
     function getIpSocket(socket) {
         // Security: only trust X-Forwarded-For when behind a trusted reverse proxy.
-        const forwarded = trustProxy
-            ? socket.handshake.headers['x-forwarded-for'] || socket.handshake.headers['X-Forwarded-For']
-            : null;
-        if (forwarded) {
-            return forwarded.split(',')[0].trim();
-        }
-        return socket.handshake.address;
+        return getForwardedIp(socket.handshake.headers, trustProxy) || socket.handshake.address;
     }
 
     // Global flag: true while at least one host is logged in (several hosts can run meetings in parallel)

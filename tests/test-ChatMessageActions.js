@@ -122,6 +122,24 @@ describe('chat message actions', () => {
         assert.deepEqual(spoken, ['hello there']);
     });
 
+    it('keeps the line breaks of plain text, not the ones between HTML elements', () => {
+        const { window, rc } = setup();
+        const { document } = window;
+        const style = document.createElement('style');
+        style.textContent = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'GroupChat.css'), 'utf8');
+        document.head.appendChild(style);
+        document.body.className = 'chat';
+        document.getElementById('chatPublicMessages').className = 'chat-history';
+
+        const whiteSpace = (msg) => {
+            const li = rc.appendMessage('left', '', 'Me', 'me', msg, 'all', 'all');
+            return window.getComputedStyle(li.querySelector('.message > span')).whiteSpace;
+        };
+        assert.equal(whiteSpace('first line\nsecond line'), 'pre-wrap');
+        assert.equal(whiteSpace('&lt;ul&gt;\n  &lt;li&gt;one&lt;/li&gt;\n&lt;/ul&gt;'), 'pre-wrap');
+        assert.notEqual(whiteSpace('<h1>Title</h1>\n<p>text</p>\n'), 'pre-wrap');
+    });
+
     it('hides Speech for image messages in the AI assistant chats', () => {
         const { window, rc } = setup();
         rc.appendMessage('left', '', 'Me', 'me', `<img src="${GIF_URL}">`, 'ChatGPT', 'ChatGPT');
@@ -418,6 +436,38 @@ describe('chat message actions', () => {
             assert.match(rc.formatMsg(url), /^<a href=/);
         }
         assert.match(rc.formatMsg(GIF_URL), /^<img src=/);
+    });
+
+    it('shows < and > as typed in pasted lines and Markdown code', () => {
+        const { window } = setup();
+        const methods = [
+            'formatMsg(msg, useMarkdown = isChatMarkdownOn)',
+            'isValidHttpURL(input)',
+            'unescapeTags(text)',
+            'getPre(input)',
+        ];
+        window.eval(`var isChatMarkdownOn = false, isChatPasteTxt = false;
+            window.filterXSS = (text) => text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            window.Formatter = class { ${methods.map(extractMethod).join('\n')} };`);
+        const rc = Object.assign(new window.Formatter(), {
+            isHtml: () => false,
+            getLineBreaks: (s) => s.split('\n').length,
+        });
+        window.console.log = () => {};
+        const code = 'if (a < 2 && b > 1)\n  List<String> x;';
+
+        const pre = window.document.createElement('div');
+        pre.innerHTML = rc.formatMsg(code);
+        assert.equal(pre.innerHTML.startsWith('<pre>'), true);
+        assert.equal(pre.textContent, code);
+
+        const tokens = ['code', 'codespan', 'text'].map((type) => ({ type, text: 'a &lt; b' }));
+        window.marked = { parse: (text, { walkTokens }) => (tokens.forEach(walkTokens), text) };
+        assert.equal(rc.formatMsg('a < b', true), 'a &lt; b');
+        assert.deepEqual(
+            tokens.map(({ text }) => text),
+            ['a < b', 'a < b', 'a &lt; b']
+        );
     });
 
     it('replaces emoji shortcuts but keeps plain text like "Agenda:Demo"', () => {
