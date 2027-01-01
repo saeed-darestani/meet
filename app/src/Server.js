@@ -59,7 +59,7 @@ dev dependencies: {
  * @link    Official Live demo: https://sfu.mirotalk.com
  * @license Open source: AGPLv3 | Commercial/closed source (official channel): https://docs.mirotalk.com/sites/sfu/
  * @author  Miroslav Pejic - miroslav.pejic.85@gmail.com
- * @version 3.1.94
+ * @version 3.2.26
  *
  */
 
@@ -109,7 +109,12 @@ const {
 const { FeaturePolicy } = require('./FeaturePolicy');
 const { resolveGeoLocationMode, getCountry, GeoLocationRequests } = require('./GeoLocation');
 const { parseGuestPermissions } = require('./GuestPermissions');
-const { assignFallbackPresenter, isConfiguredPresenter, isOidcConfiguredPresenter } = require('./PresenterManager');
+const {
+    assignFallbackPresenter,
+    canBePresenter,
+    isConfiguredPresenter,
+    isOidcConfiguredPresenter,
+} = require('./PresenterManager');
 const { BreakoutAccess, getBreakoutMainRoomId } = require('./BreakoutAccess');
 const ServerApi = require('./ServerApi');
 const { encodeRoom, getJoinRoomPath } = require('./RoomLink');
@@ -191,7 +196,7 @@ const {
 const scheduleMeetingCfg = config.features?.scheduleMeeting || {};
 const scheduleMeetingAllowedDomains = scheduleMeetingCfg.allowedDomains || [];
 const scheduleMeetingMaxRecipients = scheduleMeetingCfg.maxRecipients || 20;
-const CLIENT_BLOCKED_PEER_INFO_TYPES = new Set(['lobby', 'presenter']);
+const CLIENT_BLOCKED_PEER_INFO_TYPES = new Set(['lobby', 'presenter', 'peerAudio']);
 
 // Branding configuration
 const brandHtmlInjection = config?.ui?.brand?.htmlInjection ?? true;
@@ -259,10 +264,10 @@ const io = socketIo(server, {
 
 const host = config?.server?.hostUrl || `http://localhost:${config?.server?.listen?.port || 3010}`;
 const trustProxy = resolveTrustProxy(config);
-if (trustProxy === true) {
+if (config?.server?.trustProxy === true) {
     log.warn(
-        'TRUST_PROXY=true uses the first X-Forwarded-For entry, which a client can forge unless the proxy overwrites the header. ' +
-            'Set the number of proxies in front of the server instead (e.g. TRUST_PROXY=1).'
+        'TRUST_PROXY=true counts as 1 proxy. With more proxies in front of the server (e.g. Cloudflare + nginx) set their number ' +
+            '(TRUST_PROXY=2), or clients share the IP of a proxy.'
     );
 }
 
@@ -372,6 +377,12 @@ function isCreateRoomTokenValid(token, roomId) {
     } catch {
         return false;
     }
+}
+
+// True when every route requires an OIDC login. The OIDC middleware covers only Express, so the Socket.IO
+// pre-join events must ask for the identity token. Like express-openid-connect, authRequired defaults to true.
+function isOidcLoginRequired() {
+    return Boolean(OIDC.enabled) && String(OIDC.config?.authRequired).toLowerCase() !== 'false';
 }
 
 // Short-lived token bound to a room, issued by GET /oidcPresenterToken only to an OIDC session whose
@@ -1635,12 +1646,11 @@ function startServer() {
     // Dumps contain participants' network/device data: require the REST API key (never the default one)
     function checkRtcStatsApiKey(req, res, next) {
         res.set('Cache-Control', 'no-store');
-        const apiKeySecret = config?.api?.keySecret;
-        if (!apiKeySecret || typeof apiKeySecret !== 'string' || apiKeySecret === 'mirotalksfu_default_secret') {
+        if (!ServerApi.hasOwnSecret()) {
             return res.status(403).json({ error: 'Set a strong API_KEY_SECRET to use the RTCStats viewer' });
         }
         const authorization = req.headers['authorization'];
-        if (typeof authorization !== 'string' || !safeCompareSecret(authorization, apiKeySecret)) {
+        if (typeof authorization !== 'string' || !safeCompareSecret(authorization, config.api.keySecret)) {
             log.debug('RTCStats viewer - Unauthorized', { ip: getIP(req) });
             return res.status(401).json({ error: 'Unauthorized' });
         }
@@ -2391,7 +2401,7 @@ function startServer() {
                     header: req.headers,
                     body: req.body,
                 });
-                return res.status(403).json({ error: 'Unauthorized!' });
+                return res.status(403).json({ error: api.getUnauthorizedError() });
             }
 
             const stats = api.getStats(roomList);
@@ -2441,7 +2451,7 @@ function startServer() {
                 header: req.headers,
                 body: req.body,
             });
-            return res.status(403).json({ error: 'Unauthorized!' });
+            return res.status(403).json({ error: api.getUnauthorizedError() });
         }
         // Get meetings (cluster: plus the meetings hosted by the other nodes)
         const meetings = api.getMeetings(roomList);
@@ -2473,7 +2483,7 @@ function startServer() {
                 header: req.headers,
                 body: req.body,
             });
-            return res.status(403).json({ error: 'Unauthorized!' });
+            return res.status(403).json({ error: api.getUnauthorizedError() });
         }
         // setup meeting URL
         const meetingURL = api.getMeetingURL();
@@ -2502,7 +2512,7 @@ function startServer() {
                 header: req.headers,
                 body: req.body,
             });
-            return res.status(403).json({ error: 'Unauthorized!' });
+            return res.status(403).json({ error: api.getUnauthorizedError() });
         }
         const { error } = api.checkPermissions(req.body?.token);
         if (error) return res.status(400).json({ error });
@@ -2533,7 +2543,7 @@ function startServer() {
                 header: req.headers,
                 body: req.body,
             });
-            return res.status(403).json({ error: 'Unauthorized!' });
+            return res.status(403).json({ error: api.getUnauthorizedError() });
         }
         const { error } = api.checkPermissions(req.body);
         if (error) return res.status(400).json({ error });
@@ -2564,7 +2574,7 @@ function startServer() {
                 header: req.headers,
                 body: req.body,
             });
-            return res.status(403).json({ error: 'Unauthorized!' });
+            return res.status(403).json({ error: api.getUnauthorizedError() });
         }
         if (!whipServer.enabled) {
             return res.status(404).json({ error: 'WHIP is not enabled on this server' });
@@ -2606,7 +2616,7 @@ function startServer() {
                     header: req.headers,
                     body: req.body,
                 });
-                return res.status(403).json({ error: 'Unauthorized!' });
+                return res.status(403).json({ error: api.getUnauthorizedError() });
             }
             // End the meeting
             const { room } = req.params;
@@ -2646,7 +2656,6 @@ function startServer() {
             allowed: 'meetingPeers',
             type: 'removePeer',
             payload: { room: req.params.room, peerId: req.params.peerId, message: req.body?.message },
-            requireOwnSecret: true,
         })
     );
 
@@ -2656,11 +2665,10 @@ function startServer() {
             allowed: 'meetingPeers',
             type: 'peerAction',
             payload: { room: req.params.room, peerId: req.params.peerId, action: req.body?.action },
-            requireOwnSecret: true,
         })
     );
 
-    async function handleRoomRequest(req, res, { allowed, type, payload, requireOwnSecret = false }) {
+    async function handleRoomRequest(req, res, { allowed, type, payload }) {
         try {
             if (restApi.allowed && !restApi.allowed[allowed]) {
                 return res.status(403).json({
@@ -2672,13 +2680,7 @@ function startServer() {
             const api = new ServerApi(host, authorization);
             if (!api.isAuthorized()) {
                 log.debug(`MiroTalk ${type} - Unauthorized`, { header: req.headers, body: req.body });
-                return res.status(403).json({ error: 'Unauthorized!' });
-            }
-            if (requireOwnSecret && api.usesDefaultSecret()) {
-                return res.status(403).json({
-                    success: false,
-                    error: 'Set your own API_KEY_SECRET to use this endpoint.',
-                });
+                return res.status(403).json({ error: api.getUnauthorizedError() });
             }
             let result = roomHandlers[type](payload);
             // Cluster: the meeting may be hosted by another node
@@ -2977,9 +2979,11 @@ function startServer() {
             }
             log.info('Server config', getServerConfig());
 
-            // Warn if default secrets are still in use
-            if (config.api?.keySecret === 'mirotalksfu_default_secret') {
-                log.warn('WARNING: API_KEY_SECRET is set to the default value. Change it before deploying!');
+            // Warn if secrets are missing or still the published defaults
+            if (!ServerApi.hasOwnSecret()) {
+                log.warn(
+                    'WARNING: API_KEY_SECRET is unset or set to the default value. REST API requests will be rejected until you set your own (e.g. "openssl rand -hex 32")'
+                );
             }
             if (rtmpEnabled) {
                 const rtmpApiSecret = rtmpCfg?.apiSecret || '';
@@ -3194,7 +3198,7 @@ function startServer() {
             }
         });
 
-        socket.on('createRoom', async ({ room_id, token }, callback) => {
+        socket.on('createRoom', async ({ room_id, token, oidc_identity_token }, callback) => {
             // Security: reject invalid room ids (XSS / path traversal / empty).
             if (!Validator.isValidRoomName(room_id)) {
                 log.warn('[createRoom] - Invalid room name', { room_id });
@@ -3216,6 +3220,13 @@ function startServer() {
                 return callback({
                     error: `Too many room creation requests. Please try again after ${minutesLabel(createRoomLimiterMinutes)}.`,
                 });
+            }
+
+            // Security: checked before the room lookup, so without a login a socket can't be bound to a room
+            // nor find out which rooms exist.
+            if (isOidcLoginRequired() && !getOidcTokenUser(oidc_identity_token, room_id)) {
+                log.warn('[createRoom] - OIDC login required', { ip, room_id });
+                return callback({ error: 'unauthorized' });
             }
 
             if (roomList.has(room_id)) {
@@ -3280,13 +3291,17 @@ function startServer() {
                 }
                 socket.peerNameChecks.push(now);
 
-                const { room_id, peer_name, peer_uuid, peer_token } = dataObject || {};
+                const { room_id, peer_name, peer_uuid, peer_token, oidc_identity_token } = dataObject || {};
                 if (
                     !Validator.isValidRoomName(room_id) ||
                     typeof peer_name !== 'string' ||
                     !peer_name.trim() ||
                     peer_name.length > 254
                 ) {
+                    return cb({ inUse: false });
+                }
+
+                if (isOidcLoginRequired() && !getOidcTokenUser(oidc_identity_token, room_id)) {
                     return cb({ inUse: false });
                 }
 
@@ -3341,6 +3356,12 @@ function startServer() {
             delete data.oidc_presenter_token;
             const oidcUser = getOidcTokenUser(data.oidc_identity_token, socket.room_id);
             delete data.oidc_identity_token;
+
+            // Security: a peer_token does not replace the OIDC login, same as the HTTP routes
+            if (isOidcLoginRequired() && !oidcUser) {
+                log.warn('[Join] - OIDC login required', { ip: peer_ip, room_id: socket.room_id });
+                return cb('unauthorized');
+            }
 
             // Breakout room pass issued by the main room presenter, consumed here and never stored on the peer
             const breakoutPass = data.breakout_pass;
@@ -3494,19 +3515,31 @@ function startServer() {
             const configuredPresenter =
                 isConfiguredPresenter(authenticatedUsername, hostCfg?.presenters?.list) || oidcPresenter;
             const isBreakoutRoom = socket.room_id.includes('_breakout_');
+            const isHostProtected = hostCfg.protected || hostCfg.user_auth;
+            // Security: where a login is configured a guest is never the first presenter, it joins as a guest
+            // (also when the host left). With host protection a guest alone in the room is refused below.
+            const isFirstPresenterAllowed =
+                canBePresenter(
+                    { authUser: authenticatedUsername, isOidcUser: Boolean(oidcUser) },
+                    hostCfg,
+                    OIDC.enabled
+                ) ||
+                (isHostProtected && isAlone);
             const shouldRegisterPresenter =
                 configuredPresenter ||
                 (!isBreakoutRoom &&
+                    isFirstPresenterAllowed &&
                     hostCfg?.presenters?.join_first &&
                     Object.keys(presenters[socket.room_id] || {}).length === 0) ||
                 (peer_token && is_presenter);
-            const isPresenter = peer_token
-                ? is_presenter || oidcPresenter
-                : shouldRegisterPresenter || isPeerPresenter(socket.room_id, socket.id, peer_name, peer_uuid);
+            // Same role told to the room and enforced by the server, whatever the token asks for
+            const isPresenter = Boolean(
+                shouldRegisterPresenter || isPeerPresenter(socket.room_id, socket.id, peer_name, peer_uuid)
+            );
 
             // Security: with host protection a peer without a login can't become presenter
             // (a peer with a token already passed the room check above)
-            if ((hostCfg.protected || hostCfg.user_auth) && isPresenter && !roomAllowedForUser) {
+            if (isHostProtected && isPresenter && !roomAllowedForUser) {
                 log.warn('[Join] - Presenter not allowed for this peer', { peer_name, room_id: room.id });
                 return cb('notAllowed');
             }
@@ -3543,7 +3576,6 @@ function startServer() {
             const emailPayload = {
                 room_id: room.id,
                 peer_name: peer_name,
-                domain: socket.handshake.headers.host?.split(':')[0] || '',
                 os: os_name ? `${os_name} ${os_version}` : '',
                 browser: browser_name ? `${browser_name} ${browser_version}` : '',
             };
@@ -3561,6 +3593,7 @@ function startServer() {
 
             const newPeer = new Peer(socket.id, data);
             newPeer.authUser = authenticatedUsername;
+            newPeer.isOidcUser = Boolean(oidcUser);
             room.addPeer(newPeer);
             if (socket.hasSession) room.enableResume(socket.id);
             room.aiAccess.setIdentity(socket.id, createAIIdentity({ username: authenticatedUsername, oidcUser }));
@@ -4318,6 +4351,10 @@ function startServer() {
 
             switch (data.type) {
                 case 'privacy':
+                    data.peer_id = socket.id;
+                    data.peer_name = peer.peer_name;
+                    data.active = data.active === true;
+                    data.broadcast = true;
                     peer.updatePeerInfo({ type: data.type, status: data.active });
                     break;
                 case 'ejectAll':
@@ -4331,10 +4368,16 @@ function startServer() {
                     else delete data.message;
                     break;
                 case 'peerAudio':
+                    // Only the owner changes the volume everyone hears, what a listener sets stays on its own device
+                    if (!peer.getProducer(data.audioProducerId) || !Number.isFinite(data.volume)) return;
+                    data.peer_id = socket.id;
+                    data.peer_name = peer.peer_name;
+                    data.volumeInputId = `${socket.id}___pVolume`;
+                    data.volume = Math.min(1, Math.max(0, data.volume));
+                    data.broadcast = true;
+                    delete data.audioConsumerId;
                     // Keep producer volume to update consumer on join room...
-                    if (data.audioProducerId) {
-                        peer.updatePeerInfo({ type: data.type, volume: data.volume * 100 });
-                    }
+                    peer.updatePeerInfo({ type: data.type, volume: data.volume * 100 });
                     break;
                 case 'remoteControl':
                 case 'remoteControlOK':
@@ -4357,13 +4400,24 @@ function startServer() {
                         if (typeof id !== 'string' || !/^[\w.@:-]{6,64}$/.test(id)) return;
                         if (typeof password !== 'string' || !/^[^\s<>&"'`]{1,64}$/.test(password)) return;
                     }
+                    data.from_peer_name = peer.peer_name;
                     break;
                 }
                 case 'roomEmoji':
                     if (!canUse('reactions_cant_send')) return;
+                    data.peer_id = socket.id;
+                    data.peer_name = peer.peer_name;
+                    data.broadcast = true;
                     break;
                 case 'transcriptionAll':
                     if (!canUse('transcription_cant_use')) return;
+                    data.data = {
+                        ...data.data,
+                        peer_id: socket.id,
+                        peer_name: peer.peer_name,
+                        peer_avatar: peer.peer_avatar || false,
+                    };
+                    data.broadcast = true;
                     break;
                 case 'transcript':
                     if (!canUse('transcription_cant_use')) return;
@@ -4985,6 +5039,12 @@ function startServer() {
             if (data.type === 'hand' && data.status && room._moderator?.hand_cant_raise) {
                 if (!room.isAllowedBy('hand_cant_raise', socket.id)) return;
             }
+
+            // Bind the update to the sending connection: never trust client supplied identity
+            data.room_id = socket.room_id;
+            data.peer_id = socket.id;
+            data.peer_name = peer.peer_name;
+            data.peer_presenter = data.peer_presenter === true && peer.peer_presenter === true;
 
             peer.updatePeerInfo(data);
 
@@ -7523,12 +7583,7 @@ function startServer() {
                 delete presenters[socket.room_id][socket.id];
             }
 
-            const fallbackPresenter = assignFallbackPresenter(
-                socket.room_id,
-                room,
-                presenters,
-                hostCfg?.presenters?.join_first
-            );
+            const fallbackPresenter = assignFallbackPresenter(socket.room_id, room, presenters, hostCfg, OIDC.enabled);
             if (fallbackPresenter) {
                 log.debug('[Disconnect] - assigned fallback presenter', {
                     room_id: socket.room_id,
@@ -7654,12 +7709,7 @@ function startServer() {
                 delete presenters[socket.room_id][socket.id];
             }
 
-            const fallbackPresenter = assignFallbackPresenter(
-                socket.room_id,
-                room,
-                presenters,
-                hostCfg?.presenters?.join_first
-            );
+            const fallbackPresenter = assignFallbackPresenter(socket.room_id, room, presenters, hostCfg, OIDC.enabled);
             if (fallbackPresenter) {
                 log.debug('[REMOVE ME] - assigned fallback presenter', {
                     room_id: socket.room_id,

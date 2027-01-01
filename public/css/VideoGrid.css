@@ -632,8 +632,13 @@ body:not(.keep-video-buttons-visible) [data-has-camera] > .videoMenuBar.hidden ~
     cursor: pointer;
 }
 
-.fileShareControls button:hover {
+.fileShareControls button:hover,
+.fileShareControls button[aria-pressed='true'] {
     background: var(--surface-3);
+}
+
+.fileShareControls button[aria-pressed='false'] {
+    opacity: 0.5;
 }
 
 .fileShareControls input[type='range'] {
@@ -946,7 +951,7 @@ input[type='range'] {
     margin: 6px;
     padding: 4px 8px;
     height: auto;
-    font-size: 10px;
+    font-size: 11px;
     max-width: calc(100% - 12px);
     box-sizing: border-box;
     overflow: hidden;

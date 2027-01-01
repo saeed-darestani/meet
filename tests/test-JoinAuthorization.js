@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const sinon = require('sinon');
-const { isConfiguredPresenter } = require('../app/src/PresenterManager');
+const { canBePresenter, isConfiguredPresenter } = require('../app/src/PresenterManager');
 const { findHostUser } = require('../app/src/HostUsers');
 const { createIdentity } = require('../app/src/AiAccess');
 const PeerSession = require('../app/src/PeerSession');
@@ -19,6 +19,10 @@ const handlersSource = serverSource.slice(
 const authorizationSource = serverSource.slice(
     serverSource.indexOf('    async function isRoomAllowedForUser('),
     serverSource.indexOf('    async function getPeerGeoLocation(')
+);
+const oidcLoginSource = serverSource.slice(
+    serverSource.indexOf('function isOidcLoginRequired('),
+    serverSource.indexOf('const OIDC_PRESENTER_TOKEN_EXP')
 );
 
 describe('Socket.IO join authorization', () => {
@@ -83,6 +87,8 @@ describe('Socket.IO join authorization', () => {
             decodeToken: () => token,
             isAuthPeer: async (username, password) => username === 'alice' && password === 'alice-password',
             getAuthPeer: (username, password) => findHostUser(hostCfg.users, username, password),
+            OIDC: { enabled: false, config: { authRequired: false } },
+            canBePresenter,
             isConfiguredPresenter,
             isOidcPresenterTokenValid: () => false,
             getOidcTokenUser: () => null,
@@ -103,7 +109,7 @@ describe('Socket.IO join authorization', () => {
             getActiveRooms: () => [],
             getRTMPActiveStreams: () => [],
             widget: { alert: { enabled: false }, enabled: false },
-            nodemailer: { sendEmailAlert() {}, sendWaitingAlert: sinon.spy() },
+            nodemailer: { sendEmailAlert() {}, sendEmailNotifications() {}, sendWaitingAlert: sinon.spy() },
             handleJoinWebHook: sinon.spy(),
             serverRecordingEnabled: true,
             createRecUploadToken: sinon.stub().returns('recording-token'),
@@ -113,7 +119,7 @@ describe('Socket.IO join authorization', () => {
             PEER_NAME_CHECK_LIMIT: 20,
             PEER_NAME_CHECK_WINDOW_MS: 60000,
         });
-        vm.runInContext(`${authorizationSource}\n${handlersSource}`, context);
+        vm.runInContext(`${oidcLoginSource}\n${authorizationSource}\n${handlersSource}`, context);
         const data = {
             room_id: roomId,
             peer_info: {
@@ -298,6 +304,52 @@ describe('Socket.IO join authorization', () => {
         assertDenied(state, await joinExistingRoom(state));
     });
 
+    it('admits a guest as a guest, never as presenter, in a protected room the host left', async () => {
+        const state = setup({ protected: true, user_auth: false, presenters: { list: [], join_first: true } });
+        state.room.getPeers().set('other-guest', { id: 'other-guest', peer_name: 'Other' });
+        state.data.peer_info.peer_token = '';
+        state.data.peer_info.peer_presenter = true;
+        const result = await joinExistingRoom(state);
+        assert.equal(result.id, 'room-b');
+        assert.equal(Object.keys(state.presenters['room-b']).length, 0);
+    });
+
+    it('gives the role back to the host returning to a protected room with only guests', async () => {
+        const state = setup(
+            { protected: true, user_auth: false, presenters: { list: [], join_first: true } },
+            'room-a'
+        );
+        state.room.getPeers().set('other-guest', { id: 'other-guest', peer_name: 'Other' });
+        state.token.presenter = 'true';
+        const result = await joinExistingRoom(state);
+        assert.equal(result.id, 'room-a');
+        assert.equal(state.presenters['room-a'][state.socket.id].is_presenter, true);
+    });
+
+    for (const [reason, presenters] of [
+        ['first in a room without presenter', { list: [], join_first: true }],
+        ['listed in PRESENTERS', { list: ['alice'], join_first: false }],
+    ]) {
+        it(`shows as presenter a token user the server made presenter: ${reason}`, async () => {
+            const state = setup({ presenters }, 'room-a');
+            state.room.getPeers().set('other', { id: 'other', peer_name: 'Other' });
+            state.context.Peer = require('../app/src/Peer');
+            await joinExistingRoom(state);
+            assert.equal(state.presenters['room-a'][state.socket.id].is_presenter, true);
+            assert.equal(state.room.addPeer.firstCall.args[0].peer_info.peer_presenter, true);
+        });
+    }
+
+    it('keeps a token user without the presenter role a participant while a presenter is in the room', async () => {
+        const state = setup({ presenters: { list: [], join_first: true } }, 'room-a');
+        state.room.getPeers().set('host', { id: 'host', peer_name: 'Host' });
+        state.presenters['room-a'] = { host: { is_presenter: true } };
+        state.context.Peer = require('../app/src/Peer');
+        await joinExistingRoom(state);
+        assert.equal(state.socket.id in state.presenters['room-a'], false);
+        assert.equal(state.room.addPeer.firstCall.args[0].peer_info.peer_presenter, false);
+    });
+
     it('preserves tokenless guest access when only host protection is enabled', async () => {
         const state = setup({ protected: true, user_auth: false });
         state.data.peer_info.peer_token = '';
@@ -324,6 +376,77 @@ describe('Socket.IO join authorization', () => {
         assert.equal(result.id, 'room-b');
         assert.equal(state.presenters['room-b'][state.socket.id].is_configured_presenter, true);
         assert.equal(state.data.oidc_presenter_token, undefined);
+    });
+
+    for (const isAlone of [true, false]) {
+        it(`with OIDC gives the first presenter role to a logged-in user, never to a guest (alone: ${isAlone})`, async () => {
+            for (const oidcUser of [null, { sub: 'auth0|1' }]) {
+                const state = setup({ user_auth: false, presenters: { list: [], join_first: true } });
+                if (!isAlone) state.room.getPeers().set('other', { id: 'other', peer_name: 'Other' });
+                state.context.OIDC.enabled = true;
+                state.context.getOidcTokenUser = () => oidcUser;
+                state.data.peer_info.peer_token = '';
+                state.data.peer_info.peer_presenter = true;
+                assert.equal((await joinExistingRoom(state)).id, 'room-b');
+                assert.equal(state.room.addPeer.firstCall.args[0].isOidcUser, Boolean(oidcUser));
+                assert.equal(state.socket.id in state.presenters['room-b'], Boolean(oidcUser));
+            }
+        });
+    }
+
+    describe('OIDC login required for all routes (authRequired)', () => {
+        function oidcState(token) {
+            const state = setup({ protected: false, user_auth: false }, 'room-a');
+            state.context.OIDC = { enabled: true, config: { authRequired: true } };
+            state.context.getOidcTokenUser = (value, roomId) =>
+                value === 'identity-proof' && roomId === 'room-a' ? { sub: 'auth0|1' } : null;
+            state.data.peer_info.peer_token = '';
+            if (token) state.data.oidc_identity_token = token;
+            state.socket.room_id = 'room-a';
+            return state;
+        }
+
+        async function join(state) {
+            const callback = sinon.spy();
+            await state.handlers.join(state.data, callback);
+            return callback.firstCall.args[0];
+        }
+
+        it('refuses a socket without a valid login, even with a valid peer_token', async () => {
+            for (const [token, peerToken] of [
+                [undefined, ''],
+                ['forged', ''],
+                [undefined, 'signed-alice-token'],
+            ]) {
+                const state = oidcState(token);
+                state.data.peer_info.peer_token = peerToken;
+                assert.equal(await join(state), 'unauthorized');
+                assert.equal(state.room.addPeer.callCount, 0);
+                assert.equal(state.room.toJson.callCount, 0);
+            }
+        });
+
+        it('admits a logged-in user', async () => {
+            const state = oidcState('identity-proof');
+            assert.equal((await join(state)).id, 'room-a');
+            assert.equal(state.room.addPeer.callCount, 1);
+        });
+
+        it('tells the names in use only to a logged-in user', async () => {
+            for (const [token, inUse] of [
+                [undefined, false],
+                ['identity-proof', true],
+            ]) {
+                const state = oidcState();
+                state.room.getPeers().set('other', { id: 'other', peer_name: 'Alex' });
+                const callback = sinon.spy();
+                await state.handlers.checkPeerName(
+                    { room_id: 'room-a', peer_name: 'Alex', oidc_identity_token: token },
+                    callback
+                );
+                assert.equal(callback.firstCall.args[0].inUse, inUse);
+            }
+        });
     });
 
     it('identifies the logged-in user for the AI access, never from the client supplied name', async () => {

@@ -74,6 +74,7 @@ function setup() {
         isSpeechSynthesisSupported: true,
         speechUtterances: new Map(),
         isMobileDevice: true,
+        setTippy() {},
         waitingMessages: new Map(),
         getId: (id) => window.document.getElementById(id),
         isValidAvatarURL: () => false,
@@ -182,8 +183,6 @@ describe('chat message actions', () => {
                     log: { debug() {}, warn() {} },
                 });
                 window.eval(`isPresenter = ${id === HOST};
-                    var swalBackground = '', image = {};
-                    var swalDestructiveOptions = () => ({});
                     window.CSS = { escape: (s) => s };
                     window.Deleter = class extends Client { ${clientMethods.join('\n')} };`);
                 const rc = Object.assign(new window.Deleter(), base, {
@@ -200,11 +199,12 @@ describe('chat message actions', () => {
                     socket: { emit: (event, data) => handlers[event](data) },
                 });
                 const client = { window, rc, dialog: null, whileOpen() {} };
-                window.Swal = {
-                    fire: async (options) => {
-                        client.dialog = options.title;
+                window.ConfirmPopover = {
+                    ask: async (bin, options) => {
+                        assert.equal(bin.id, 'msg-delete-0');
+                        client.dialog = options.text;
                         client.whileOpen();
-                        return { isConfirmed: true };
+                        return true;
                     },
                 };
                 clients[id] = client;

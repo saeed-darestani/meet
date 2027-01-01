@@ -7,7 +7,7 @@
  * @link    Official Live demo: https://sfu.mirotalk.com
  * @license Open source: AGPLv3 | Commercial/closed source (official channel): https://docs.mirotalk.com/sites/sfu/
  * @author  Miroslav Pejic - miroslav.pejic.85@gmail.com
- * @version 3.1.94
+ * @version 3.2.26
  *
  */
 
@@ -365,6 +365,7 @@ class RoomClient {
         this.serverRestartReconnectAttempts = 120; // ~30 min at the 15s max backoff
         this.reloadPending = false; // Set once the socket is back and the page is about to reload
         this.reconnectMediaState = null; // Audio/video/screen state captured when the connection was lost
+        this.reconnectFileShare = null; // File shared from the device when the connection was lost
         this.silentReconnect = false; // If true, no popup will be shown on reconnect
         this.resumePending = false; // Connection lost: the server keeps my place in the room for a short time
         this.mediaPathStale = false; // The device changed network: the media needs a new path
@@ -537,6 +538,7 @@ class RoomClient {
         this.isApplyingParticipantViewMode = false;
         this.isPinSoundMuted = false;
         this.participantViewRestoreTimer = null;
+        this.autoPinnedSelfId = null; // my own tile, on the stage only because nobody else was there
         this.isFollowMeActive = false;
         this.isChatPinned = false;
         this.autoUnpinnedPanel = null; // panel switched to full size because the window got too narrow
@@ -787,7 +789,7 @@ class RoomClient {
         // ####################################################
 
         this.createRoom(this.room_id).then(async (proceed) => {
-            // Cluster: the page is being moved to the server node hosting this room
+            // Login required, or cluster: the page is being moved to the server node hosting this room
             if (proceed === false) return;
             const data = {
                 room_id: this.room_id,
@@ -832,15 +834,26 @@ class RoomClient {
     }
 
     async createRoom(room_id) {
-        const token = await this.getCreateRoomToken(room_id);
+        const [token, { oidc_identity_token }] = await Promise.all([
+            this.getCreateRoomToken(room_id),
+            this.getOidcTokens(room_id),
+        ]);
+        let unauthorized = false;
         const response = await this.socket
             .request('createRoom', {
                 room_id,
                 token,
+                ...(oidc_identity_token && { oidc_identity_token }),
             })
             .catch((err) => {
                 console.log('Create room:', err);
+                unauthorized = err === 'unauthorized';
             });
+        // OIDC session missing or expired: opening this page again goes through the login and comes back here
+        if (unauthorized) {
+            this.userUnauthorized(window.location.href);
+            return false;
+        }
         // Horizontal scaling: another server node hosts this room, reload the same page there
         if (response?.redirect) {
             try {
@@ -1299,7 +1312,10 @@ class RoomClient {
             ? showShareCardWhenReady()
             : sound('joined', { event: 'participants' });
 
-        if (this.isScreenAllowed) {
+        const fileShare = this.takeReconnectFileShare();
+        if (fileShare) {
+            this.askToShareFileAgain(fileShare);
+        } else if (this.isScreenAllowed) {
             this.shareScreen();
         }
     }
@@ -2816,6 +2832,7 @@ class RoomClient {
         this.resumePending = false;
         this._isConnected = true;
         this.reconnectMediaState = null;
+        this.reconnectFileShare = null;
         this.closeReconnectAlert(true, '');
 
         participantsCount = session.peer_counts;
@@ -2967,7 +2984,18 @@ class RoomClient {
     saveReconnectMediaState() {
         if (this.reconnectMediaState || !this.peer_info) return;
         const { peer_audio, peer_video, peer_screen } = this.peer_info;
-        this.reconnectMediaState = { peer_audio, peer_video, peer_screen };
+        // A shared file is published as a screen, but the rejoin must ask for the file, not for the screen
+        const share = this.localFileShare;
+        this.reconnectMediaState = { peer_audio, peer_video, peer_screen: peer_screen && !share };
+        if (share) {
+            const { file, source } = share;
+            this.reconnectFileShare = {
+                name: file.name,
+                size: file.size,
+                time: source.ended ? 0 : source.currentTime,
+                loop: source.loop,
+            };
+        }
     }
 
     handleReconnectAttempt(attempt) {
@@ -3090,6 +3118,7 @@ class RoomClient {
         this.updatePeerInfoInLocalStorage({ ...this.peer_info, ...this.reconnectMediaState });
         const reconnectDirectJoinURL = this.getReconnectDirectJoinURL();
         this.chatStore?.keepForReconnection();
+        this.keepFileShareForReconnection();
         setTimeout(() => {
             runRoomExit(() => {
                 isExiting = true;
@@ -3406,23 +3435,7 @@ class RoomClient {
                 // Handle Virtual Background and Blur using MediaPipe
                 if (video && isMediaStreamTrackAndTransformerSupported) {
                     const videoTrack = stream.getVideoTracks()[0];
-
-                    if (virtualBackgroundBlurLevel) {
-                        // Apply blur before sending it to WebRTC stream
-                        stream = await virtualBackground.applyBlurToWebRTCStream(
-                            videoTrack,
-                            virtualBackgroundBlurLevel
-                        );
-                    } else if (virtualBackgroundSelectedImage) {
-                        // Apply virtual background to WebRTC stream
-                        stream = await virtualBackground.applyVirtualBackgroundToWebRTCStream(
-                            videoTrack,
-                            virtualBackgroundSelectedImage
-                        );
-                    } else if (virtualBackgroundTransparent) {
-                        // Apply Transparent virtual background to WebRTC stream
-                        stream = await virtualBackground.applyTransparentVirtualBackgroundToWebRTCStream(videoTrack);
-                    }
+                    stream = await this.applyVideoBackgroundToStream(stream);
                     // The producer sends the processed track: keep the camera to release it with the producer
                     if (stream.getVideoTracks()[0] !== videoTrack) this.videoBackgroundSourceTrack = videoTrack;
                 }
@@ -3983,6 +3996,35 @@ class RoomClient {
             console.warn('Virtual background swap failed, restarting the camera', error);
             return false;
         }
+    }
+
+    // The camera with the selected background. If it cannot start (e.g. its model does not download)
+    // the plain camera is sent; the saved choice is kept, so the next join tries again
+    async applyVideoBackgroundToStream(stream) {
+        const videoTrack = stream.getVideoTracks()[0];
+        try {
+            if (virtualBackgroundBlurLevel) {
+                return await virtualBackground.applyBlurToWebRTCStream(videoTrack, virtualBackgroundBlurLevel);
+            }
+            if (virtualBackgroundSelectedImage) {
+                return await virtualBackground.applyVirtualBackgroundToWebRTCStream(
+                    videoTrack,
+                    virtualBackgroundSelectedImage
+                );
+            }
+            if (virtualBackgroundTransparent) {
+                return await virtualBackground.applyTransparentVirtualBackgroundToWebRTCStream(videoTrack);
+            }
+        } catch (error) {
+            console.error('Virtual background could not be started, sending the original camera', error);
+            virtualBackgroundBlurLevel = null;
+            virtualBackgroundSelectedImage = null;
+            virtualBackgroundTransparent = null;
+            this.syncVideoBackgroundSelection();
+            if (typeof refreshVisualEffectsUi === 'function') refreshVisualEffectsUi();
+            userLog('warning', 'The background could not be changed. Please try again.', 'top-end', 6000);
+        }
+        return stream;
     }
 
     // Stop the virtual background pipeline and the camera that fed it
@@ -4788,8 +4830,10 @@ class RoomClient {
             myScreenPinBtn: myScreenPinBtn ? myScreenPinBtn.id : null,
         });
         if (myScreenWrap) myScreenWrap.style.display = isHideMeActive ? 'none' : 'block';
-        if (isHideMeActive && this.isVideoPinned && myVideoPinBtn) myVideoPinBtn.click();
-        if (isHideMeActive && this.isVideoPinned && myScreenPinBtn) myScreenPinBtn.click();
+        // Unpin only my own tiles: with someone else on the stage the click would pin me instead
+        const isPinned = (id) => this.isVideoPinned && this.pinnedVideoPlayerId === id;
+        if (isHideMeActive && myVideoPinBtn && isPinned(this.videoProducerId)) myVideoPinBtn.click();
+        if (isHideMeActive && myScreenPinBtn && isPinned(this.screenProducerId)) myScreenPinBtn.click();
         if (myVideoWrap) myVideoWrap.style.display = isHideMeActive ? 'none' : 'block';
         if (myVideoWrapOff) myVideoWrapOff.style.display = isHideMeActive ? 'none' : 'block';
         hideMeIcon.className = isHideMeActive ? html.hideMeOn : html.hideMeOff;
@@ -5028,18 +5072,16 @@ class RoomClient {
                 this.popupPeerInfo(p.id, this.peer_info);
                 this.checkPeerInfoStatus(this.peer_info);
 
-                if (!this.isMobileDevice) {
-                    this.setTippy(pn.id, 'Toggle Pin', 'bottom');
-                    this.setTippy(ha.id, 'Toggle Focus mode', 'bottom');
-                    this.setTippy(pip.id, 'Toggle picture in picture', 'bottom');
-                    this.setTippy(ts.id, 'Snapshot', 'bottom');
-                    BUTTONS.producerVideo.drawingButton &&
-                        isScreen &&
-                        this.setTippy(dw.id, 'Enable screen drawing', 'bottom');
-                    isScreen && this.setTippy(cl.id, 'Toggle camera layout', 'bottom');
-                    this.setTippy(vp.id, 'Toggle video privacy', 'bottom');
-                    this.setTippy(au.id, 'Audio status', 'bottom');
-                }
+                this.setTippy(pn.id, 'Toggle Pin', 'bottom');
+                this.setTippy(ha.id, 'Toggle Focus mode', 'bottom');
+                this.setTippy(pip.id, 'Toggle picture in picture', 'bottom');
+                this.setTippy(ts.id, 'Snapshot', 'bottom');
+                BUTTONS.producerVideo.drawingButton &&
+                    isScreen &&
+                    this.setTippy(dw.id, 'Enable screen drawing', 'bottom');
+                isScreen && this.setTippy(cl.id, 'Toggle camera layout', 'bottom');
+                this.setTippy(vp.id, 'Toggle video privacy', 'bottom');
+                this.setTippy(au.id, 'Audio status', 'bottom');
 
                 handleAspectRatio();
                 console.log('[addProducer] Video-element-count', this.videoMediaContainer.childElementCount);
@@ -6008,20 +6050,18 @@ class RoomClient {
 
                 if (typeof applyParticipantGridVisibility === 'function') applyParticipantGridVisibility();
 
-                if (!this.isMobileDevice) {
-                    this.setTippy(pn.id, 'Toggle Pin', 'bottom');
-                    this.setTippy(ha.id, 'Toggle Focus mode', 'bottom');
-                    this.setTippy(pip.id, 'Toggle picture in picture', 'bottom');
-                    this.setTippy(ts.id, 'Snapshot', 'bottom');
-                    BUTTONS.consumerVideo.drawingButton &&
-                        remoteIsScreen &&
-                        this.setTippy(dw.id, 'Enable screen drawing', 'bottom');
-                    remoteIsScreen && this.setTippy(cl.id, 'Toggle camera layout', 'bottom');
-                    this.setTippy(cm.id, 'Hide', 'bottom');
-                    this.setTippy(au.id, 'Mute', 'bottom');
-                    this.setTippy(pv.id, 'Volume', 'bottom');
-                    sav && this.setTippy(sav.id, 'Screen audio volume', 'bottom');
-                }
+                this.setTippy(pn.id, 'Toggle Pin', 'bottom');
+                this.setTippy(ha.id, 'Toggle Focus mode', 'bottom');
+                this.setTippy(pip.id, 'Toggle picture in picture', 'bottom');
+                this.setTippy(ts.id, 'Snapshot', 'bottom');
+                BUTTONS.consumerVideo.drawingButton &&
+                    remoteIsScreen &&
+                    this.setTippy(dw.id, 'Enable screen drawing', 'bottom');
+                remoteIsScreen && this.setTippy(cl.id, 'Toggle camera layout', 'bottom');
+                this.setTippy(cm.id, 'Hide', 'bottom');
+                this.setTippy(au.id, 'Mute', 'bottom');
+                this.setTippy(pv.id, 'Volume', 'bottom');
+                sav && this.setTippy(sav.id, 'Screen audio volume', 'bottom');
 
                 // Use helper function to set audio volume
                 this.setAV(
@@ -6412,7 +6452,7 @@ class RoomClient {
 
         if (isParticipantsListOpen) getRoomParticipants();
 
-        if (!this.isMobileDevice && remotePeer) {
+        if (remotePeer) {
             this.setTippy(sm.id, 'Send message', 'bottom');
             this.setTippy(sf.id, 'Send file', 'bottom');
             this.setTippy(sv.id, 'Send video', 'bottom');
@@ -8110,6 +8150,7 @@ class RoomClient {
             };
             btnPn.addEventListener('click', () => {
                 if (!this.isPinSoundMuted) this.sound('click');
+                if (!this.isApplyingFocusMode) this.autoPinnedSelfId = null;
                 // Switch pin: move the currently pinned tile back to the grid and pin this one instead
                 if (this.isVideoPinned && this.pinnedVideoPlayerId && this.pinnedVideoPlayerId !== videoPlayer.id) {
                     if (typeof this.restorePinnedVideoToGrid === 'function') this.restorePinnedVideoToGrid();
@@ -8197,14 +8238,14 @@ class RoomClient {
 
     scheduleParticipantViewRestore() {
         // Focus mode brings back its own speaker view on unfocus
-        if (this.isVideoPinned || isHideALLVideosActive) return;
+        if (!this.isStageAvailable() || isHideALLVideosActive) return;
         const mode = localStorageSettings?.participant_view;
         if (!mode?.startsWith('speaker-') && mode !== 'livestream') return;
 
         clearTimeout(this.participantViewRestoreTimer);
         this.participantViewRestoreTimer = setTimeout(() => {
             this.participantViewRestoreTimer = null;
-            if (!this.isVideoPinned && !isHideALLVideosActive && typeof setParticipantViewMode === 'function') {
+            if (this.isStageAvailable() && !isHideALLVideosActive && typeof setParticipantViewMode === 'function') {
                 setParticipantViewMode(mode, false, false);
             }
         }, 250);
@@ -9145,6 +9186,7 @@ class RoomClient {
         if (!this.isChatPinned) elemDisplay(chat.id, true, 'flex');
         this.toggleChatHistorySize(isParticipantsListHidden && (this.isChatPinned || this.isChatMaximized));
         plist.style.width = this.isChatPinned || this.isMobileDevice ? '100%' : 'var(--plist-width)';
+        plist.classList.toggle('is-full-screen', this.isMobileDevice);
         plist.style.position = this.isMobileDevice ? 'fixed' : 'absolute';
         this.updateChatFooterVisibility();
     }
@@ -10825,13 +10867,11 @@ class RoomClient {
 
         if (!this.isRestoringChat) chatHistory.scrollTop += 500;
 
-        if (!this.isMobileDevice) {
-            this.setTippy('msg-delete-' + chatMessagesId, 'Delete', 'top');
-            this.setTippy('msg-edit-' + chatMessagesId, 'Edit', 'top');
-            this.setTippy('msg-copy-' + chatMessagesId, 'Copy', 'top');
-            this.setTippy('msg-speech-' + chatMessagesId, 'Speech', 'top');
-            this.setTippy('msg-react-' + chatMessagesId, 'React', 'top');
-        }
+        this.setTippy('msg-delete-' + chatMessagesId, 'Delete', 'top');
+        this.setTippy('msg-edit-' + chatMessagesId, 'Edit', 'top');
+        this.setTippy('msg-copy-' + chatMessagesId, 'Copy', 'top');
+        this.setTippy('msg-speech-' + chatMessagesId, 'Speech', 'top');
+        this.setTippy('msg-react-' + chatMessagesId, 'React', 'top');
 
         chatMessagesId++;
         // Update empty chat notice after adding a message
@@ -11189,19 +11229,13 @@ class RoomClient {
 
         if (!this.canDeleteChatMessage(msgEl)) return;
 
-        Swal.fire({
-            background: swalBackground,
-            position: 'center',
-            title: this.isChatMessageOnlyMine(msgEl) ? 'Delete this Message?' : 'Delete this message for everyone?',
-            imageUrl: image.delete,
-            ...swalDestructiveOptions(),
+        ConfirmPopover.ask(msgEl.querySelector('button[id^="msg-delete-"]'), {
+            text: this.isChatMessageOnlyMine(msgEl) ? 'Delete this Message?' : 'Delete this message for everyone?',
             confirmButtonText: 'Delete',
             cancelButtonText: 'Cancel',
-            showClass: { popup: 'animate__animated animate__fadeInDown' },
-            hideClass: { popup: 'animate__animated animate__fadeOutUp' },
-        }).then((result) => {
-            // Checked again: my role can change, or the message be delivered, while the dialog is open
-            if (!result.isConfirmed || !msgEl.isConnected || !this.canDeleteChatMessage(msgEl)) return;
+        }).then((confirmed) => {
+            // Checked again: my role can change, or the message be delivered, while the question is open
+            if (!confirmed || !msgEl.isConnected || !this.canDeleteChatMessage(msgEl)) return;
 
             if (!this.isChatMessageOnlyMine(msgEl)) {
                 const toId = msgEl.getAttribute('data-to-id');
@@ -12299,11 +12333,9 @@ class RoomClient {
 
             pollsContainer.appendChild(pollDiv);
 
-            if (!this.isMobileDevice) {
-                setTippy(toggleButton.id, 'Toggle voters', 'top');
-                setTippy(deletePollButton.id, 'Delete poll', 'top');
-                setTippy(editPollButton.id, 'Edit poll', 'top');
-            }
+            setTippy(toggleButton.id, 'Toggle voters', 'top');
+            setTippy(deletePollButton.id, 'Delete poll', 'top');
+            setTippy(editPollButton.id, 'Edit poll', 'top');
         });
     }
 
@@ -14895,11 +14927,9 @@ class RoomClient {
         this.handlePN(video.id, pn.id, d.id);
         // Shared media takes the main stage, like a screen share
         if (BUTTONS.videoShare.pinVideoButton && !isHideALLVideosActive) pn.click();
-        if (!this.isMobileDevice) {
-            this.setTippy(pn.id, 'Toggle Pin video player', 'bottom');
-            this.setTippy(e.id, 'Close video player', 'bottom');
-            this.setTippy(fsBtn.id, 'Full screen', 'bottom');
-        }
+        this.setTippy(pn.id, 'Toggle Pin video player', 'bottom');
+        this.setTippy(e.id, 'Close video player', 'bottom');
+        this.setTippy(fsBtn.id, 'Full screen', 'bottom');
 
         handleAspectRatio();
         this.updateShareMediaControls();
@@ -15139,19 +15169,67 @@ class RoomClient {
         return true;
     }
 
-    selectLocalMediaFile() {
+    // The page reload loses the file, and the browser can't open it again without the user
+    keepFileShareForReconnection() {
+        if (!this.reconnectFileShare) return;
+        try {
+            const fileShare = { ...this.reconnectFileShare, room_id: this.room_id };
+            sessionStorage.setItem('RECONNECT_FILE_SHARE', JSON.stringify(fileShare));
+        } catch (err) {
+            console.warn('Unable to remember the shared file', err);
+        }
+    }
+
+    takeReconnectFileShare() {
+        try {
+            const fileShare = JSON.parse(sessionStorage.getItem('RECONNECT_FILE_SHARE'));
+            sessionStorage.removeItem('RECONNECT_FILE_SHARE');
+            return fileShare?.room_id === this.room_id ? fileShare : null;
+        } catch (err) {
+            console.warn('Unable to get the shared file', err);
+            return null;
+        }
+    }
+
+    askToShareFileAgain(fileShare) {
+        if (!this.isLocalFileShareSupported()) return;
+        this.sound('open');
+        Swal.fire({
+            background: swalBackground,
+            position: 'center',
+            icon: 'question',
+            title: 'Share your file again?',
+            text: 'Choose the same file to continue from where it stopped.',
+            showCancelButton: true,
+            confirmButtonText: 'Choose file',
+            cancelButtonText: 'Cancel',
+            showClass: { popup: 'animate__animated animate__fadeInDown' },
+            hideClass: { popup: 'animate__animated animate__fadeOutUp' },
+            didOpen: () => {
+                const name = document.createElement('strong');
+                name.className = 'notranslate';
+                name.style.cssText = 'display: block; margin-top: 10px; overflow-wrap: anywhere;';
+                name.textContent = fileShare.name;
+                Swal.getHtmlContainer().appendChild(name);
+            },
+        }).then((result) => {
+            if (result.isConfirmed) this.selectLocalMediaFile(fileShare);
+        });
+    }
+
+    selectLocalMediaFile(resumeFrom = null) {
         if (!this.canShareLocalMediaFile()) return;
         const input = document.createElement('input');
         input.type = 'file';
         input.accept = 'video/*,audio/*';
         input.addEventListener('change', () => {
             const file = input.files?.[0];
-            if (file) this.shareLocalMediaFile(file);
+            if (file) this.shareLocalMediaFile(file, resumeFrom);
         });
         input.click();
     }
 
-    async shareLocalMediaFile(file) {
+    async shareLocalMediaFile(file, resumeFrom = null) {
         if (!this.canShareLocalMediaFile()) return false;
         if (file.type && !/^(video|audio)\//.test(file.type)) {
             userLog('warning', 'Please select a video or audio file', 'top-end', 6000);
@@ -15165,6 +15243,10 @@ class RoomClient {
         source.playsInline = true;
         source.preload = 'auto';
         source.src = url;
+        if (resumeFrom && resumeFrom.name === file.name && resumeFrom.size === file.size) {
+            source.currentTime = resumeFrom.time;
+            source.loop = resumeFrom.loop;
+        }
         const share = { file, url, source, captured: null, canvas: null, canvasTrack: null, ui: null };
         this.localFileShare = share;
 
@@ -15285,9 +15367,10 @@ class RoomClient {
         seek.value = 0;
         seek.setAttribute('aria-label', 'Seek');
         const time = this.createElement(elem.id + '__fileShareTime', 'span', 'fileShareTime notranslate');
+        const loop = this.createButton(elem.id + '__fileShareLoop', 'fas fa-repeat');
         const mute = this.createButton(elem.id + '__fileShareMute', '');
         const stop = this.createButton(elem.id + '__fileShareStop', 'fas fa-stop');
-        bar.append(play, seek, time, mute, stop);
+        bar.append(play, seek, time, loop, mute, stop);
 
         const { source } = share;
         play.addEventListener('click', () => {
@@ -15302,6 +15385,10 @@ class RoomClient {
             source.currentTime = Number(seek.value);
         });
         seek.addEventListener('change', () => (share.seeking = false));
+        loop.addEventListener('click', () => {
+            source.loop = !source.loop;
+            this.updateLocalFileShareControls();
+        });
         mute.addEventListener('click', () => (source.muted = !source.muted));
         stop.addEventListener('click', () => this.stopLocalFileShare());
         // Keep tile gestures (zoom, menus, pin) away from the player controls
@@ -15310,14 +15397,13 @@ class RoomClient {
         );
 
         tile.appendChild(bar);
-        share.ui = { bar, play, seek, time, mute };
+        share.ui = { bar, play, seek, time, loop, mute };
         this.updateLocalFileShareControls();
 
-        if (!this.isMobileDevice) {
-            this.setTippy(play.id, 'Play / Pause', 'top');
-            this.setTippy(mute.id, 'Mute local playback (viewers still hear it)', 'top');
-            this.setTippy(stop.id, 'Stop sharing file', 'top');
-        }
+        this.setTippy(play.id, 'Play / Pause', 'top');
+        this.setTippy(loop.id, 'Loop', 'top');
+        this.setTippy(mute.id, 'Mute local playback (viewers still hear it)', 'top');
+        this.setTippy(stop.id, 'Stop sharing file', 'top');
     }
 
     // Tooltips are destroyed too, or they would linger after the tile is gone
@@ -15335,6 +15421,7 @@ class RoomClient {
         const { source } = share;
         const playing = !source.paused && !source.ended;
         ui.play.className = playing ? 'fas fa-pause' : 'fas fa-play';
+        ui.loop.setAttribute('aria-pressed', String(source.loop));
         ui.mute.className = source.muted ? 'fas fa-volume-xmark' : 'fas fa-volume-high';
         const duration = Number.isFinite(source.duration) ? source.duration : 0;
         ui.seek.max = duration;
@@ -15966,7 +16053,7 @@ class RoomClient {
         });
     }
 
-    userUnauthorized() {
+    userUnauthorized(loginURL = `/login/?room=${encodeURIComponent(this.room_id)}`) {
         this.sound('alert');
         Swal.fire({
             allowOutsideClick: false,
@@ -15981,7 +16068,7 @@ class RoomClient {
         }).then(() => {
             // Login required to join room
             endRoomSession();
-            openURL(`/login/?room=${encodeURIComponent(this.room_id)}`);
+            openURL(loginURL);
         });
     }
 
@@ -16413,8 +16500,11 @@ class RoomClient {
                 const volume = inputElement.value / 100;
                 this.setAudioVolume(audioPlayer, volume);
 
+                // The volume a listener sets for a participant is local, only the producer shares its own
+                if (isConsumer) return;
+
                 // Update producer audio volume
-                if (!isConsumer) this.peer_info.peer_audio_volume = inputElement.value;
+                this.peer_info.peer_audio_volume = inputElement.value;
 
                 // Clear any existing timeout to prevent sending too frequently
                 if (volumeUpdateTimeout) {
@@ -16427,9 +16517,7 @@ class RoomClient {
                     const cmd = {
                         type: 'peerAudio',
                         peer_name: this.peer_name,
-                        [isConsumer ? 'audioConsumerId' : 'audioProducerId']: isConsumer
-                            ? this.audioConsumers.get(volumeInputId)
-                            : this.audioProducerId,
+                        audioProducerId: this.audioProducerId,
                         volumeInputId: volumeInputId,
                         volume: volume,
                         broadcast: true,
@@ -16551,20 +16639,16 @@ class RoomClient {
     handlePeerAudio(cmd) {
         console.log('handlePeerAudio', { cmd });
 
-        const { volumeInputId, audioProducerId, audioConsumerId, volume } = cmd;
+        const { volumeInputId, audioProducerId, volume } = cmd;
 
         const volumeInput = this.getId(volumeInputId);
 
-        if (!volumeInput) return;
+        if (!volumeInput || !audioProducerId) return;
 
         volumeInput.value = volume * 100;
 
-        if (audioProducerId) {
-            this.handleConsumerAudio(audioProducerId, volume);
-            this.toggleVolumeInput(volumeInput, volumeInput.value);
-        }
-
-        if (audioConsumerId) this.handleProducerAudio(audioConsumerId, volume);
+        this.handleConsumerAudio(audioProducerId, volume);
+        this.toggleVolumeInput(volumeInput, volumeInput.value);
     }
 
     handleConsumerAudio(audioProducerId, volume) {
@@ -16577,18 +16661,6 @@ class RoomClient {
         this.setAudioVolume(consumerAudioPlayer, volume);
 
         console.log('handleConsumerPeerAudio', { consumerAudioId, consumerAudioPlayer });
-    }
-
-    handleProducerAudio(audioConsumerId, volume) {
-        const producerAudioId = this.getProducerIdByConsumerId(audioConsumerId);
-        if (!producerAudioId) return;
-
-        const producerAudioPlayer = this.getId(producerAudioId);
-        if (!producerAudioPlayer) return;
-
-        this.setAudioVolume(producerAudioPlayer, volume);
-
-        console.log('handleProducerPeerAudio', { producerAudioId, producerAudioPlayer });
     }
 
     addVolumeEventListeners(inputElement, updateVolumeCallback) {
@@ -16692,6 +16764,8 @@ class RoomClient {
         console.log('Dominant Speaker', data);
         const { peer_id } = data;
         this.markSpeaking(peer_id);
+        // I don't need to see myself when I talk: the last remote speaker stays on my stage
+        if (peer_id === this.peer_id) return;
         if (this.dominantSpeaker && switchDominantSpeakerFocus.checked) {
             const viewMode = participantViewMode.value;
             viewMode.startsWith('speaker-') || viewMode === 'livestream'
@@ -17214,6 +17288,8 @@ class RoomClient {
                 setParticipantViewMode(restore.mode, false, false);
             }
         });
+        // Someone may have joined while I was focused on myself
+        this.scheduleParticipantViewRestore();
     }
 
     handleHFG(uid, peerId) {
@@ -19040,37 +19116,70 @@ class RoomClient {
         return this.getVideoElementByPeerId(peerId) || this.getId(peerId + '__img');
     }
 
+    isMyMediaElement(mediaElement) {
+        return mediaElement.getAttribute('name') === this.peer_id || mediaElement.id === `${this.peer_id}__img`;
+    }
+
+    // What a Follow me leader or the Livestream host has on the stage is what everyone watches: it can be themselves
+    isMyStageShared() {
+        return participantViewMode.value === 'livestream' || (this.isFollowMeActive && isPresenter);
+    }
+
+    // Nothing is pinned, or only myself while waiting for someone else
+    isStageAvailable() {
+        if (!this.isVideoPinned) return true;
+        return !!this.autoPinnedSelfId && this.autoPinnedSelfId === this.pinnedVideoPlayerId && !this.isMyStageShared();
+    }
+
     getAutoPinVideoElement() {
-        if (this.isVideoPinned && this.pinnedVideoPlayerId) {
-            return this.getId(this.pinnedVideoPlayerId);
-        }
+        const canPin = (mediaElement) => {
+            if (!mediaElement || !this.getId(`${mediaElement.id}__pin`)) return false;
+            // Hidden tiles would leave the stage empty, those collapsed by the tile limit show again when pinned
+            const tile = mediaElement.closest('.Camera');
+            return tile?.style.display !== 'none' || tile.dataset.overLimit === 'true';
+        };
 
         const presenterIds = [];
-        if (this.peer_info.peer_presenter) presenterIds.push(this.peer_id);
+        if (this.peer_info.peer_presenter && this.isMyStageShared()) presenterIds.push(this.peer_id);
         for (const peer of this.peers.values()) {
             const peerInfo = peer?.peer_info;
-            if (peerInfo?.peer_presenter) presenterIds.push(peerInfo.peer_id);
+            if (peerInfo?.peer_presenter && peerInfo.peer_id !== this.peer_id) presenterIds.push(peerInfo.peer_id);
         }
-        for (const presenterId of new Set(presenterIds)) {
+        for (const presenterId of presenterIds) {
             const presenterMediaElement = this.getParticipantMediaElementByPeerId(presenterId);
-            if (presenterMediaElement) return presenterMediaElement;
+            if (canPin(presenterMediaElement)) return presenterMediaElement;
         }
 
         const dominantMediaElementId = this._dominantSpeakerState?.prevMediaElementId;
         const dominantMediaElement = dominantMediaElementId ? this.getId(dominantMediaElementId) : null;
-        if (dominantMediaElement) return dominantMediaElement;
+        if (canPin(dominantMediaElement)) return dominantMediaElement;
 
-        return Array.from(
-            this.videoMediaContainer.querySelectorAll('video[name], [data-camera-off="true"] > img')
-        ).find((mediaElement) => this.getId(`${mediaElement.id}__pin`));
+        const mediaElements = Array.from(
+            document.querySelectorAll(
+                ['#videoMediaContainer', '#videoPinMediaContainer']
+                    .flatMap((id) => [`${id} video[name]`, `${id} [data-camera-off="true"] > img`])
+                    .join(',')
+            )
+        ).filter(canPin);
+        // Myself only when there is nobody else
+        return mediaElements.find((mediaElement) => !this.isMyMediaElement(mediaElement)) || mediaElements[0];
     }
 
     autoPinVideoForLayout() {
-        if (this.isVideoPinned) return true;
+        if (!this.isStageAvailable()) return true;
         const videoEl = this.getAutoPinVideoElement();
-        const pinButton = videoEl ? this.getId(`${videoEl.id}__pin`) : null;
-        if (!pinButton) return false;
-        pinButton.click();
+        if (!videoEl) return this.isVideoPinned;
+        if (this.isVideoPinned && this.pinnedVideoPlayerId === videoEl.id) return true;
+
+        // Someone taking my place on the stage must not play the pin click sound
+        const wasPinSoundMuted = this.isPinSoundMuted;
+        this.isPinSoundMuted = wasPinSoundMuted || this.isVideoPinned;
+        try {
+            this.getId(`${videoEl.id}__pin`).click();
+        } finally {
+            this.isPinSoundMuted = wasPinSoundMuted;
+        }
+        if (this.isVideoPinned && this.isMyMediaElement(videoEl)) this.autoPinnedSelfId = videoEl.id;
         return this.isVideoPinned;
     }
 
@@ -20020,16 +20129,14 @@ class RoomClient {
             };
         }
 
-        if (!this.isMobileDevice) {
-            this.setTippy(pin.id, 'Toggle Pin', 'bottom');
-            this.setTippy(muteAvatarAudioBtn.id, 'Mute avatar audio (local only)', 'bottom');
-            this.setTippy(interrupt.id, 'Interrupt avatar speaking', 'bottom');
-            this.setTippy(mic.id, 'Speech to avatar', 'bottom');
-            this.setTippy(shareBtn.id, 'Share avatar to room', 'bottom');
-            chatGPTToggleBtn && this.setTippy(chatGPTToggleBtn.id, 'Toggle ChatGPT interaction', 'bottom');
-            this.setTippy(fs.id, 'Toggle full screen', 'bottom');
-            this.setTippy(ss.id, 'Stop VideoAI session', 'bottom');
-        }
+        this.setTippy(pin.id, 'Toggle Pin', 'bottom');
+        this.setTippy(muteAvatarAudioBtn.id, 'Mute avatar audio (local only)', 'bottom');
+        this.setTippy(interrupt.id, 'Interrupt avatar speaking', 'bottom');
+        this.setTippy(mic.id, 'Speech to avatar', 'bottom');
+        this.setTippy(shareBtn.id, 'Share avatar to room', 'bottom');
+        chatGPTToggleBtn && this.setTippy(chatGPTToggleBtn.id, 'Toggle ChatGPT interaction', 'bottom');
+        this.setTippy(fs.id, 'Toggle full screen', 'bottom');
+        this.setTippy(ss.id, 'Stop VideoAI session', 'bottom');
 
         handleAspectRatio();
 

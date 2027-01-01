@@ -2,7 +2,7 @@
 
 /**
  * ==============================================
- * MiroTalk SFU v3.1.94 - Configuration File
+ * MiroTalk SFU v3.2.26 - Configuration File
  * ==============================================
  *
  * This file contains all configurable settings for the MiroTalk SFU application.
@@ -140,7 +140,7 @@ module.exports = {
          * Security Settings
          * -----------------
          * - trustProxy: Number of reverse proxies in front of the server (X-Forwarded-For is read from the right),
-         *   false to ignore the header, true to use its first entry (only if the proxy overwrites it)
+         *   false to ignore the header, true is the same as 1
          * - ssl: SSL certificate paths
          * - cors: Cross-origin resource sharing
          */
@@ -678,7 +678,7 @@ module.exports = {
          * - clientID           : Client identifier issued by provider
          * - clientSecret       : Client secret issued by provider
          * - secret             : Application session secret
-         * - authRequired       : Whether all routes require authentication
+         * - authRequired       : Whether all routes, and joining a room, require authentication
          * - auth0Logout        : Whether to use provider's logout endpoint
          * - idTokenSigningAlg  : Algorithm the provider signs ID tokens with (default RS256)
          * - authorizationParams: OAuth/OIDC flow parameters including:
@@ -729,7 +729,7 @@ module.exports = {
 
                 // Session configuration
                 secret: process.env.OIDC_SECRET || '', // Required when OIDC is enabled, the server won't start without it
-                authRequired: process.env.OIDC_AUTH_REQUIRED === 'true', // Whether all routes require authentication
+                authRequired: process.env.OIDC_AUTH_REQUIRED === 'true', // Whether all routes, and joining a room, require authentication
                 auth0Logout: process.env.OIDC_AUTH_LOGOUT !== 'false', // Use provider's logout endpoint
 
                 // Must match the algorithm the provider signs ID tokens with (e.g. RS256, ES256, EdDSA, ML-DSA-65)
@@ -765,7 +765,8 @@ module.exports = {
          * - protected      : Enable/disable host protection globally
          * - user_auth      : Require every participant to log in before joining (also with users_from_db=true)
          * - users_from_db  : Fetch users from API/database instead of local config
-         * - maxAttempts    : Maximum login attempts before temporary block
+         * - maxAttempts    : Maximum login attempts per client IP and username before temporary block
+         *                    (behind a reverse proxy set TRUST_PROXY, or all clients share the proxy IP)
          * - minBlockTime   : Block duration in minutes after max attempts exceeded
          *
          * API Integration:
@@ -798,13 +799,13 @@ module.exports = {
          *                 - LOGIN usernames (the `username` field of HOST_USERS, not the display name)
          *                   for host login (protected / user_auth) or a valid JWT token
          *                 - verified email or `sub` of the OIDC user when OIDC is enabled
-         *                 - '*' : any authenticated OIDC user (OIDC only); combine with
-         *                   join_first=false so guests never become presenter
+         *                 - '*' : any authenticated OIDC user (OIDC only)
          *                 The join-form display name is never matched, so with no auth enabled this
          *                 list has no effect: use join_first or a token with presenter=true instead.
          *                 Empty by default.
          * - join_first  : First joiner becomes presenter; when the last presenter leaves,
-         *                 promote the first admitted participant (default: true)
+         *                 promote the first admitted participant (default: true).
+         *                 With oidc / protected / user_auth only logged-in participants, never guests
          *
          * Documentation:
          * -------------
@@ -851,7 +852,7 @@ module.exports = {
      * Security Settings:
      * -----------------
      * - keySecret : Authentication secret for API requests
-     *               (Always override default in production)
+     *               (openssl rand -hex 32). Unset or left to the old published default, the REST API is refused
      *
      * Endpoint Control:
      * -----------------
