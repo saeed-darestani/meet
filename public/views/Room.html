@@ -49,6 +49,10 @@
         <link rel="stylesheet" href="../css/VideoEffects.css" />
         <link rel="stylesheet" href="../css/Light.css" />
 
+        <!-- Noise suppression gives up 10s after joining: start its download with the page, for slow networks -->
+
+        <link rel="preload" as="fetch" href="../js/rnnoise.wasm" crossorigin="anonymous" />
+
         <!-- https://cdnjs.com/libraries/font-awesome -->
 
         <link rel="stylesheet" href="/vendor/font-awesome@6.7.2/css/all.min.css" />

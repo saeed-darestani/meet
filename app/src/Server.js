@@ -938,6 +938,10 @@ function startServer() {
                 if (isVirtualBackgroundVideoAsset(filePath)) {
                     res.setHeader('Cache-Control', virtualBackgroundVideoCacheControl);
                 }
+                // Third-party libraries, versioned by folder: cached for a week, like the CDNs did
+                if (filePath.startsWith(path.join(dir.public, 'vendor', path.sep))) {
+                    res.setHeader('Cache-Control', 'public, max-age=604800');
+                }
             },
         })
     );
