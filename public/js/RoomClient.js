@@ -20247,7 +20247,7 @@ class RoomClient {
     }
 
     async connectToAnam(sessionToken) {
-        const { createClient, AnamEvent } = await import('https://esm.sh/@anam-ai/js-sdk@latest');
+        const { createClient, AnamEvent } = await import('/vendor/@anam-ai/js-sdk@4.31.2/anam.min.js');
 
         const anamClient = createClient(sessionToken, { disableInputAudio: true });
         this.hideVideoLoaderOnPlay(this.videoAIElement);

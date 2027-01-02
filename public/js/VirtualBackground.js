@@ -6,13 +6,12 @@ const SELFIE_SEGMENTATION_VERSION = '0.1.1675465747';
 // Keep in sync with video-effects/face-tracker.js: both share the cached tasks-vision WASM
 const VB_TASKS_VISION_VERSION = '1.2.0';
 const VB_TASKS_VISION = Object.freeze({
-    visionBundleUrl: `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VB_TASKS_VISION_VERSION}/vision_bundle.mjs`,
-    wasmBaseUrl: `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VB_TASKS_VISION_VERSION}/wasm`,
-    modelUrl:
-        'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite',
+    visionBundleUrl: `/vendor/@mediapipe/tasks-vision@${VB_TASKS_VISION_VERSION}/vision_bundle.mjs`,
+    wasmBaseUrl: `/vendor/@mediapipe/tasks-vision@${VB_TASKS_VISION_VERSION}/wasm`,
+    modelUrl: '/vendor/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite',
     // Person = not background, with a hair class: cleaner edges, used by the worker on the GPU delegate
     multiclassModelUrl:
-        'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite',
+        '/vendor/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite',
 });
 
 // The main-thread engine gives up after this time, like the worker
@@ -595,8 +594,7 @@ class VirtualBackground {
 
         try {
             const segmentation = new SelfieSegmentation({
-                locateFile: (file) =>
-                    `https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@${SELFIE_SEGMENTATION_VERSION}/${file}`,
+                locateFile: (file) => `/vendor/@mediapipe/selfie_segmentation@${SELFIE_SEGMENTATION_VERSION}/${file}`,
             });
 
             segmentation.setOptions({

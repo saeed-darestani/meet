@@ -1,3 +1,4 @@
 .github
 public/sfu
 app/api/docs/scalar.standalone.js
+public/vendor

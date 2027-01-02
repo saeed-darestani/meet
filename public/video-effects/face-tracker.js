@@ -22,13 +22,12 @@
 
     const MEDIAPIPE_VERSION = '1.2.0';
     const DEFAULT_MEDIAPIPE = Object.freeze({
-        visionBundleUrl: `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/vision_bundle.mjs`,
-        wasmBaseUrl: `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`,
-        modelUrl:
-            'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+        visionBundleUrl: `/vendor/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/vision_bundle.mjs`,
+        wasmBaseUrl: `/vendor/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/wasm`,
+        modelUrl: '/vendor/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
         // BlazeFace full range (~1 MB, loaded on first use): finds faces several meters from the camera
         faceDetectorModelUrl:
-            'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_full_range/float16/1/blaze_face_full_range.tflite',
+            '/vendor/mediapipe-models/face_detector/blaze_face_full_range/float16/1/blaze_face_full_range.tflite',
     });
 
     // Square crop around a far face: its side in face sizes (the face fills about 40% of it)

@@ -31,10 +31,9 @@
         sampleIntervalMs: 250,
         cooldownMs: 4000,
         minConfidence: 0.5,
-        visionBundleUrl: `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${tasksVisionVersion}/vision_bundle.mjs`,
-        wasmBaseUrl: `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${tasksVisionVersion}/wasm`,
-        modelUrl:
-            'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task',
+        visionBundleUrl: `/vendor/@mediapipe/tasks-vision@${tasksVisionVersion}/vision_bundle.mjs`,
+        wasmBaseUrl: `/vendor/@mediapipe/tasks-vision@${tasksVisionVersion}/wasm`,
+        modelUrl: '/vendor/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task',
         baseUrl: GESTURE_BASE_URL,
     });
 

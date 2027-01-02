@@ -21,16 +21,16 @@
     const { vec3 } = VFX;
 
     const THREE_VERSION = '0.181.0';
-    const THREE_CDN = `https://cdn.jsdelivr.net/npm/three@${THREE_VERSION}`;
+    const THREE_BASE = `/vendor/three@${THREE_VERSION}`;
     const DEFAULT_THREE = Object.freeze({
-        threeUrl: `${THREE_CDN}/+esm`,
-        gltfLoaderUrl: `${THREE_CDN}/examples/jsm/loaders/GLTFLoader.js/+esm`,
-        meshoptDecoderUrl: `${THREE_CDN}/examples/jsm/libs/meshopt_decoder.module.js/+esm`,
-        roomEnvironmentUrl: `${THREE_CDN}/examples/jsm/environments/RoomEnvironment.js/+esm`,
-        dracoLoaderUrl: `${THREE_CDN}/examples/jsm/loaders/DRACOLoader.js/+esm`,
-        dracoDecoderPath: `${THREE_CDN}/examples/jsm/libs/draco/gltf/`,
-        ktx2LoaderUrl: `${THREE_CDN}/examples/jsm/loaders/KTX2Loader.js/+esm`,
-        ktx2TranscoderPath: `${THREE_CDN}/examples/jsm/libs/basis/`,
+        threeUrl: `${THREE_BASE}/build/three.module.min.js`,
+        gltfLoaderUrl: `${THREE_BASE}/examples/jsm/loaders/GLTFLoader.js`,
+        meshoptDecoderUrl: `${THREE_BASE}/examples/jsm/libs/meshopt_decoder.module.js`,
+        roomEnvironmentUrl: `${THREE_BASE}/examples/jsm/environments/RoomEnvironment.js`,
+        dracoLoaderUrl: `${THREE_BASE}/examples/jsm/loaders/DRACOLoader.js`,
+        dracoDecoderPath: `${THREE_BASE}/examples/jsm/libs/draco/gltf/`,
+        ktx2LoaderUrl: `${THREE_BASE}/examples/jsm/loaders/KTX2Loader.js`,
+        ktx2TranscoderPath: `${THREE_BASE}/examples/jsm/libs/basis/`,
     });
 
     // Share of the head rotation applied to the shoulders of a bust

@@ -633,7 +633,7 @@
         async function loadSipModule() {
             if (sipModule) return sipModule;
             setSipStatus('Loading SIP library...', 'busy');
-            sipModule = await import('https://cdn.jsdelivr.net/npm/sip.js@0.21.2/lib/index.min.js');
+            sipModule = await import('/vendor/sip.js@0.21.2/sip.min.js');
             return sipModule;
         }
 
